@@ -1,0 +1,55 @@
+namespace bloodywake
+
+@derive(Show)
+pub struct WavError {
+    pub message: str
+}
+
+priv fn u16_le(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1].to_u16() << 8)
+}
+
+priv fn u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+priv fn tag_eq(b: [u8], at: u64, t: [u8]) -> bool {
+    if at + 4 > b.len() || t.len() < 4 { return false }
+    b[at] == t[0] && b[at + 1] == t[1] && b[at + 2] == t[2] && b[at + 3] == t[3]
+}
+
+/// Extract raw little-endian PCM16 mono 16 kHz sample bytes from a RIFF/WAVE file.
+/// Skips auxiliary chunks (such as `FLLR`, `JUNK`, `LIST`) emitted by macOS `afconvert` and ffmpeg.
+pub fn parse_wav_pcm16_16k_mono(data: [u8]) -> Vec<u8> fails { WavError } {
+    if data.len() < 44 || !tag_eq(data, 0u64, b"RIFF") || !tag_eq(data, 8u64, b"WAVE") {
+        fail WavError { message: "wav: missing RIFF/WAVE header" }
+    }
+    let have_fmt = false
+    let pos: u64 = 12u64
+    while pos + 8 <= data.len() {
+        let size = u32_le(data, pos + 4).to_u64()
+        let body = pos + 8
+        if body + size > data.len() {
+            fail WavError { message: "wav: truncated chunk" }
+        }
+        if tag_eq(data, pos, b"fmt ") {
+            if size < 16 { fail WavError { message: "wav: fmt chunk too short" } }
+            let audio_fmt = u16_le(data, body)
+            let channels = u16_le(data, body + 2)
+            let sample_rate = u32_le(data, body + 4)
+            let bits = u16_le(data, body + 14)
+            if audio_fmt != 1u16 { fail WavError { message: "wav: expected PCM format (1)" } }
+            if channels != 1u16 { fail WavError { message: "wav: expected mono (1 channel)" } }
+            if sample_rate != 16000u32 { fail WavError { message: "wav: expected 16000 Hz sample rate" } }
+            if bits != 16u16 { fail WavError { message: "wav: expected 16-bit PCM samples" } }
+            have_fmt = true
+        } else if tag_eq(data, pos, b"data") {
+            if !have_fmt { fail WavError { message: "wav: data chunk appeared before fmt chunk" } }
+            return data[body..body + size].to_vec()
+        }
+        // RIFF chunks are word-aligned (padded to even byte count).
+        let step = if size % 2 == 1 { size + 1 } else { size }
+        pos = body + step
+    }
+    fail WavError { message: "wav: missing data chunk" }
+}

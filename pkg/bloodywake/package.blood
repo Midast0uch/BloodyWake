@@ -1,0 +1,14 @@
+Package {
+    name: "bloodywake"
+    caps: []
+    test_caps: [.Fs, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "silero", caps: [] }
+        Dep { name: "endpointer", caps: [] }
+        Dep { name: "matcher", caps: [] }
+        Dep { name: "asr", caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "tinyasr", caps: [.Scheduler] }
+    ]
+}

@@ -1,0 +1,252 @@
+namespace silero
+
+/// conv1: 128 rows by 4 time steps of a 3-tap, pad-1, stride-1 convolution. x is [129 in][4 time], y is [4 time][128].
+@inline(never)
+priv fn conv1(x: [f32; 516], mut y: [f32; 512]) {
+    for p in 0u64..8 {
+        let b0 = std.simd.f32x8.load(B1, p * 64)
+        let b1 = std.simd.f32x8.load(B1, p * 64 + 32)
+        let a00 = b0
+        let a01 = b1
+        let a10 = b0
+        let a11 = b1
+        let a20 = b0
+        let a21 = b1
+        let a30 = b0
+        let a31 = b1
+        let w: [u8] = C1[p * 24768..(p + 1) * 24768]
+        for j in 0u64..129 {
+            let v = std.simd.f32x4.load_slice(x, j * 4)
+            let x0 = std.simd.f32x8.splat(v.lane(0))
+            let x1 = std.simd.f32x8.splat(v.lane(1))
+            let x2 = std.simd.f32x8.splat(v.lane(2))
+            let x3 = std.simd.f32x8.splat(v.lane(3))
+            let row: [u8] = w[j * 192..j * 192 + 192]
+            let at: u64 = 0
+            let k0 = std.simd.f32x8.load(row, at)
+            let k1 = std.simd.f32x8.load(row, at + 32)
+            a10 = std.simd.f32x8.fma(k0, x0, a10)
+            a11 = std.simd.f32x8.fma(k1, x0, a11)
+            a20 = std.simd.f32x8.fma(k0, x1, a20)
+            a21 = std.simd.f32x8.fma(k1, x1, a21)
+            a30 = std.simd.f32x8.fma(k0, x2, a30)
+            a31 = std.simd.f32x8.fma(k1, x2, a31)
+            let m0 = std.simd.f32x8.load(row, at + 64)
+            let m1 = std.simd.f32x8.load(row, at + 96)
+            a00 = std.simd.f32x8.fma(m0, x0, a00)
+            a01 = std.simd.f32x8.fma(m1, x0, a01)
+            a10 = std.simd.f32x8.fma(m0, x1, a10)
+            a11 = std.simd.f32x8.fma(m1, x1, a11)
+            a20 = std.simd.f32x8.fma(m0, x2, a20)
+            a21 = std.simd.f32x8.fma(m1, x2, a21)
+            a30 = std.simd.f32x8.fma(m0, x3, a30)
+            a31 = std.simd.f32x8.fma(m1, x3, a31)
+            let n0 = std.simd.f32x8.load(row, at + 128)
+            let n1 = std.simd.f32x8.load(row, at + 160)
+            a00 = std.simd.f32x8.fma(n0, x1, a00)
+            a01 = std.simd.f32x8.fma(n1, x1, a01)
+            a10 = std.simd.f32x8.fma(n0, x2, a10)
+            a11 = std.simd.f32x8.fma(n1, x2, a11)
+            a20 = std.simd.f32x8.fma(n0, x3, a20)
+            a21 = std.simd.f32x8.fma(n1, x3, a21)
+        }
+        let o = p * 16
+        relu8(a00, mut y, o)
+        relu8(a01, mut y, o + 8)
+        relu8(a10, mut y, o + 128)
+        relu8(a11, mut y, o + 136)
+        relu8(a20, mut y, o + 256)
+        relu8(a21, mut y, o + 264)
+        relu8(a30, mut y, o + 384)
+        relu8(a31, mut y, o + 392)
+    }
+}
+
+@inline
+priv fn relu8(v: simd<f32, 8>, mut y: [f32], at: u64) {
+    std.simd.f32x8.store_slice(std.simd.f32x8.max(v, std.simd.f32x8.splat(0.0)), mut y, at)
+}
+
+/// conv2: 64 rows by 2 time steps, stride 2. t0 = W1 x0 + W2 x1, t1 = W0 x1 + W1 x2 + W2 x3. x is [4 time][128], y is [2 time][64].
+@inline(never)
+priv fn conv2(x: [f32; 512], mut y: [f32; 128]) {
+    for p in 0u64..2 {
+        let a0 = std.simd.f32x8.load(B2, p * 128)
+        let a1 = std.simd.f32x8.load(B2, p * 128 + 32)
+        let a2 = std.simd.f32x8.load(B2, p * 128 + 64)
+        let a3 = std.simd.f32x8.load(B2, p * 128 + 96)
+        let c0 = a0
+        let c1 = a1
+        let c2 = a2
+        let c3 = a3
+        let w: [u8] = C2[p * 49152..(p + 1) * 49152]
+        for j in 0u64..128 {
+            let x0 = std.simd.f32x8.splat(x[j])
+            let x1 = std.simd.f32x8.splat(x[128 + j])
+            let x2 = std.simd.f32x8.splat(x[256 + j])
+            let x3 = std.simd.f32x8.splat(x[384 + j])
+            let row: [u8] = w[j * 384..j * 384 + 384]
+            let at: u64 = 0
+            c0 = std.simd.f32x8.fma(std.simd.f32x8.load(row, at), x1, c0)
+            c1 = std.simd.f32x8.fma(std.simd.f32x8.load(row, at + 32), x1, c1)
+            c2 = std.simd.f32x8.fma(std.simd.f32x8.load(row, at + 64), x1, c2)
+            c3 = std.simd.f32x8.fma(std.simd.f32x8.load(row, at + 96), x1, c3)
+            let m0 = std.simd.f32x8.load(row, at + 128)
+            let m1 = std.simd.f32x8.load(row, at + 160)
+            let m2 = std.simd.f32x8.load(row, at + 192)
+            let m3 = std.simd.f32x8.load(row, at + 224)
+            a0 = std.simd.f32x8.fma(m0, x0, a0)
+            a1 = std.simd.f32x8.fma(m1, x0, a1)
+            a2 = std.simd.f32x8.fma(m2, x0, a2)
+            a3 = std.simd.f32x8.fma(m3, x0, a3)
+            c0 = std.simd.f32x8.fma(m0, x2, c0)
+            c1 = std.simd.f32x8.fma(m1, x2, c1)
+            c2 = std.simd.f32x8.fma(m2, x2, c2)
+            c3 = std.simd.f32x8.fma(m3, x2, c3)
+            let n0 = std.simd.f32x8.load(row, at + 256)
+            let n1 = std.simd.f32x8.load(row, at + 288)
+            let n2 = std.simd.f32x8.load(row, at + 320)
+            let n3 = std.simd.f32x8.load(row, at + 352)
+            a0 = std.simd.f32x8.fma(n0, x1, a0)
+            a1 = std.simd.f32x8.fma(n1, x1, a1)
+            a2 = std.simd.f32x8.fma(n2, x1, a2)
+            a3 = std.simd.f32x8.fma(n3, x1, a3)
+            c0 = std.simd.f32x8.fma(n0, x3, c0)
+            c1 = std.simd.f32x8.fma(n1, x3, c1)
+            c2 = std.simd.f32x8.fma(n2, x3, c2)
+            c3 = std.simd.f32x8.fma(n3, x3, c3)
+        }
+        let o = p * 32
+        relu8(a0, mut y, o)
+        relu8(a1, mut y, o + 8)
+        relu8(a2, mut y, o + 16)
+        relu8(a3, mut y, o + 24)
+        relu8(c0, mut y, o + 64)
+        relu8(c1, mut y, o + 72)
+        relu8(c2, mut y, o + 80)
+        relu8(c3, mut y, o + 88)
+    }
+}
+
+/// y[64] += W[in][2][64] applied to two input vectors u, v (64-row panel).
+@inline
+priv fn panel2(w: [u8], u: [f32], v: [f32], mut acc: [f32; 64]) {
+    let a0 = std.simd.f32x8.load_slice(acc, 0)
+    let a1 = std.simd.f32x8.load_slice(acc, 8)
+    let a2 = std.simd.f32x8.load_slice(acc, 16)
+    let a3 = std.simd.f32x8.load_slice(acc, 24)
+    let a4 = std.simd.f32x8.load_slice(acc, 32)
+    let a5 = std.simd.f32x8.load_slice(acc, 40)
+    let a6 = std.simd.f32x8.load_slice(acc, 48)
+    let a7 = std.simd.f32x8.load_slice(acc, 56)
+    for j in 0u64..u.len() {
+        let s = std.simd.f32x8.splat(u[j])
+        let row: [u8] = w[j * 512..j * 512 + 512]
+        let at: u64 = 0
+        a0 = std.simd.f32x8.fma(std.simd.f32x8.load(row, at), s, a0)
+        a1 = std.simd.f32x8.fma(std.simd.f32x8.load(row, at + 32), s, a1)
+        a2 = std.simd.f32x8.fma(std.simd.f32x8.load(row, at + 64), s, a2)
+        a3 = std.simd.f32x8.fma(std.simd.f32x8.load(row, at + 96), s, a3)
+        a4 = std.simd.f32x8.fma(std.simd.f32x8.load(row, at + 128), s, a4)
+        a5 = std.simd.f32x8.fma(std.simd.f32x8.load(row, at + 160), s, a5)
+        a6 = std.simd.f32x8.fma(std.simd.f32x8.load(row, at + 192), s, a6)
+        a7 = std.simd.f32x8.fma(std.simd.f32x8.load(row, at + 224), s, a7)
+        let r = std.simd.f32x8.splat(v[j])
+        a0 = std.simd.f32x8.fma(std.simd.f32x8.load(row, at + 256), r, a0)
+        a1 = std.simd.f32x8.fma(std.simd.f32x8.load(row, at + 288), r, a1)
+        a2 = std.simd.f32x8.fma(std.simd.f32x8.load(row, at + 320), r, a2)
+        a3 = std.simd.f32x8.fma(std.simd.f32x8.load(row, at + 352), r, a3)
+        a4 = std.simd.f32x8.fma(std.simd.f32x8.load(row, at + 384), r, a4)
+        a5 = std.simd.f32x8.fma(std.simd.f32x8.load(row, at + 416), r, a5)
+        a6 = std.simd.f32x8.fma(std.simd.f32x8.load(row, at + 448), r, a6)
+        a7 = std.simd.f32x8.fma(std.simd.f32x8.load(row, at + 480), r, a7)
+    }
+    std.simd.f32x8.store_slice(a0, mut acc, 0)
+    std.simd.f32x8.store_slice(a1, mut acc, 8)
+    std.simd.f32x8.store_slice(a2, mut acc, 16)
+    std.simd.f32x8.store_slice(a3, mut acc, 24)
+    std.simd.f32x8.store_slice(a4, mut acc, 32)
+    std.simd.f32x8.store_slice(a5, mut acc, 40)
+    std.simd.f32x8.store_slice(a6, mut acc, 48)
+    std.simd.f32x8.store_slice(a7, mut acc, 56)
+}
+
+/// y[64] += W[in][1][64] applied to one input vector u (64-row panel).
+@inline
+priv fn panel1(w: [u8], u: [f32], mut acc: [f32; 64]) {
+    let a0 = std.simd.f32x8.load_slice(acc, 0)
+    let a1 = std.simd.f32x8.load_slice(acc, 8)
+    let a2 = std.simd.f32x8.load_slice(acc, 16)
+    let a3 = std.simd.f32x8.load_slice(acc, 24)
+    let a4 = std.simd.f32x8.load_slice(acc, 32)
+    let a5 = std.simd.f32x8.load_slice(acc, 40)
+    let a6 = std.simd.f32x8.load_slice(acc, 48)
+    let a7 = std.simd.f32x8.load_slice(acc, 56)
+    for j in 0u64..u.len() {
+        let s = std.simd.f32x8.splat(u[j])
+        let row: [u8] = w[j * 256..j * 256 + 256]
+        let at: u64 = 0
+        a0 = std.simd.f32x8.fma(std.simd.f32x8.load(row, at), s, a0)
+        a1 = std.simd.f32x8.fma(std.simd.f32x8.load(row, at + 32), s, a1)
+        a2 = std.simd.f32x8.fma(std.simd.f32x8.load(row, at + 64), s, a2)
+        a3 = std.simd.f32x8.fma(std.simd.f32x8.load(row, at + 96), s, a3)
+        a4 = std.simd.f32x8.fma(std.simd.f32x8.load(row, at + 128), s, a4)
+        a5 = std.simd.f32x8.fma(std.simd.f32x8.load(row, at + 160), s, a5)
+        a6 = std.simd.f32x8.fma(std.simd.f32x8.load(row, at + 192), s, a6)
+        a7 = std.simd.f32x8.fma(std.simd.f32x8.load(row, at + 224), s, a7)
+    }
+    std.simd.f32x8.store_slice(a0, mut acc, 0)
+    std.simd.f32x8.store_slice(a1, mut acc, 8)
+    std.simd.f32x8.store_slice(a2, mut acc, 16)
+    std.simd.f32x8.store_slice(a3, mut acc, 24)
+    std.simd.f32x8.store_slice(a4, mut acc, 32)
+    std.simd.f32x8.store_slice(a5, mut acc, 40)
+    std.simd.f32x8.store_slice(a6, mut acc, 48)
+    std.simd.f32x8.store_slice(a7, mut acc, 56)
+}
+
+priv fn load_bias(b: [u8], from: u64, mut acc: [f32; 64]) {
+    for i in 0u64..8 {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load(b, from + i * 32), mut acc, i * 8)
+    }
+}
+
+@inline @overflow(wrap)
+priv fn exp8(x0: simd<f32, 8>) -> simd<f32, 8> {
+    let x = std.simd.f32x8.min(std.simd.f32x8.max(x0, std.simd.f32x8.splat(-87.0)), std.simd.f32x8.splat(88.0))
+    let magic = std.simd.f32x8.splat(12582912.0)
+    let nm = std.simd.f32x8.fma(x, std.simd.f32x8.splat(1.442695), magic)
+    let n = nm - magic
+    let r = std.simd.f32x8.fma(n, std.simd.f32x8.splat(-0.693359375), x)
+    r = std.simd.f32x8.fma(n, std.simd.f32x8.splat(0.000212194440), r)
+    let p = std.simd.f32x8.splat(0.00019875691500)
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.0013981999507))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.0083334519073))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.041665795894))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.16666665459))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.50000001201))
+    let one = std.simd.f32x8.splat(1.0)
+    p = std.simd.f32x8.fma(p, r, one)
+    p = std.simd.f32x8.fma(p, r, one)
+    let raw: [u8; 32] = [0; 32]
+    std.simd.f32x8.store(nm, mut raw, 0)
+    // bits(nm) = 0x4B400000 + n, so (bits + 127 - 0x4B400000) << 23 is bits(2^n)
+    let e = (std.simd.i32x8.load(raw, 0) + std.simd.i32x8.splat(127i32 - 1262485504i32)) << std.simd.i32x8.splat(23i32)
+    std.simd.i32x8.store(e, mut raw, 0)
+    p * std.simd.f32x8.load(raw, 0)
+}
+
+@inline
+priv fn sigm8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let one = std.simd.f32x8.splat(1.0)
+    one / (one + exp8(-x))
+}
+
+/// tanh(x) = (e - 1) / (e + 1) with e = exp(2x). The clamp keeps e + 1 far below f32 max on any input.
+@inline
+priv fn tanh8(x0: simd<f32, 8>) -> simd<f32, 8> {
+    let one = std.simd.f32x8.splat(1.0)
+    let x = std.simd.f32x8.min(std.simd.f32x8.max(x0, std.simd.f32x8.splat(-40.0)), std.simd.f32x8.splat(40.0))
+    let e = exp8(x + x)
+    (e - one) / (e + one)
+}

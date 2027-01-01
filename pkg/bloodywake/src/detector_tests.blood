@@ -1,0 +1,118 @@
+namespace bloodywake
+
+priv fn make_test_wav(pcm_bytes: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(44u64 + pcm_bytes.len())
+    let data_len = pcm_bytes.len().to_u32()
+    b.push_str("RIFF")
+    b.push_u32_le(36u32 + data_len)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(16000u32)
+    b.push_u32_le(32000u32)
+    b.push_u16_le(2u16)
+    b.push_u16_le(16u16)
+    b.push_str("data")
+    b.push_u32_le(data_len)
+    b.push_bytes(pcm_bytes)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "parse_wav_pcm16_16k_mono extracts PCM data and rejects bad headers" {
+    let payload: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    let wav = make_test_wav(payload)
+    let got = parse_wav_pcm16_16k_mono(wav.view_of())?
+    assert got.len() == 8u64 && got[0] == 1u8 && got[7] == 8u8
+    assert (try parse_wav_pcm16_16k_mono(b"NOT_A_WAV")).is_err()
+}
+
+test "detector stays silent on pure silence with FakeFixed" {
+    provide { asr.FakeFixed("hey jarvis") } {
+        let d = Detector.new(Config {
+            matcher: matcher.Config { phrases: ["Hey Jarvis"] },
+        })
+        let silence = Vec.filled<u8>(1024u64 * 20u64, 0u8)
+        let evs = d.feed_pcm16_bytes(silence.view_of())
+        assert evs.len() == 0u64
+        assert d.segments_decoded() == 0u64
+        assert d.wakes_triggered() == 0u64
+    }
+}
+
+test "tinyasr_e2e_wav_clips runs full silero -> endpointer -> tinyasr -> matcher pipeline" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let model_path = "models/en-ru-uk.tzf.gz"
+        let pos_path = "out/wake_positive.wav"
+        let neg_path = "out/wake_negative.wav"
+        let have_model = std.sys.Fs.exists(model_path)?
+        let have_pos = std.sys.Fs.exists(pos_path)?
+        let have_neg = std.sys.Fs.exists(neg_path)?
+        if !have_model || !have_pos || !have_neg {
+            // Skip cleanly in environments without downloaded model weights or generated clips.
+            assert true
+            return
+        }
+
+        let t_load0 = std.perf.now_ns()
+        let pack = std.sys.Fs.read(model_path)?
+        let model = tiny.WakeModel.load(move pack, "en", 4u64)?
+        let load_ms = (std.perf.now_ns() - t_load0) / 1_000_000u64
+
+        let pos_wav = std.sys.Fs.read(pos_path)?
+        let neg_wav = std.sys.Fs.read(neg_path)?
+
+        provide { tiny.AsrLayer(model) } {
+            let d = Detector.new(Config {
+                matcher: matcher.Config {
+                    phrases: ["Hey Jarvis"],
+                    aliases: ["a jarvis", "hey jarvas"],
+                    max_edit_distance: 1u64,
+                },
+                emit_non_matches: true,
+            })
+
+            let pos_events = d.feed_wav(pos_wav.view_of())?
+            let got_wake = false
+            for ev in pos_events {
+                match ev {
+                    .Wake(w) => {
+                        got_wake = true
+                        let ms = w.decode_ns / 1_000_000u64
+                        std.sys.Stdio.eprintln("[E2E POS] WAKE phrase='${w.phrase}' transcript='${w.transcript}' norm='${w.normalized}' edit=${w.edit_distance} seg_ms=${w.segment_ms} speech_ms=${w.speech_ms} decode_ms=${ms} load_ms=${load_ms}")
+                    }
+                    .Transcript(t) => {
+                        let ms = t.decode_ns / 1_000_000u64
+                        std.sys.Stdio.eprintln("[E2E POS] NO_WAKE transcript='${t.transcript}' norm='${t.normalized}' seg_ms=${t.segment_ms} decode_ms=${ms}")
+                    }
+                    .AsrError { error, .. } => {
+                        std.sys.Stdio.eprintln("[E2E POS] ASR_ERROR ${error.message}")
+                    }
+                    _ => {}
+                }
+            }
+            assert got_wake
+
+            d.reset()
+            let neg_events = d.feed_wav(neg_wav.view_of())?
+            let false_wake = false
+            let saw_neg_transcript = false
+            for ev in neg_events {
+                match ev {
+                    .Wake(w) => {
+                        false_wake = true
+                        std.sys.Stdio.eprintln("[E2E NEG] FALSE_WAKE transcript='${w.transcript}'")
+                    }
+                    .Transcript(t) => {
+                        saw_neg_transcript = true
+                        let ms = t.decode_ns / 1_000_000u64
+                        std.sys.Stdio.eprintln("[E2E NEG] TRANSCRIPT '${t.transcript}' norm='${t.normalized}' seg_ms=${t.segment_ms} speech_ms=${t.speech_ms} decode_ms=${ms}")
+                    }
+                    _ => {}
+                }
+            }
+            assert !false_wake && saw_neg_transcript
+        }
+    }
+}

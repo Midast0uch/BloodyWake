@@ -1,0 +1,133 @@
+namespace endpointer
+
+@budget(max_heap_allocs: 0)
+priv fn step_i16_bytes_no_alloc(mut ep: WakeEndpointer, pcm_le: [u8]) -> FrameAction {
+    ep.step_i16_bytes(pcm_le)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_with_prob_no_alloc(mut ep: WakeEndpointer, prob: f32, frame: [f32; 512]) -> FrameAction {
+    ep.step_with_prob(prob, frame)
+}
+
+test "step_i16_bytes makes zero heap allocations on silence" {
+    let ep = WakeEndpointer.new(Config {})
+    let pcm: [u8; 1024] = [0u8; 1024]
+    for _ in 0u64..25 {
+        let a = step_i16_bytes_no_alloc(mut ep, pcm)
+        assert a == .Idle
+    }
+}
+
+test "pre-roll, onset, silence hangover, and SegmentReady run with zero heap allocations" {
+    let cfg = Config {
+        pre_roll_ms: 128u64,    // 4 frames
+        min_speech_ms: 160u64,  // 5 frames
+        min_silence_ms: 128u64, // 4 frames
+        max_speech_ms: 1600u64,
+    }
+    let ep = WakeEndpointer.new(cfg)
+
+    // 6 frames of idle silence (tagged with distinct sample values so we can verify pre-roll FIFO order)
+    for f in 0u64..6 {
+        let frame: [f32; 512] = [f.to_f32() + 1.0f32; 512]
+        let a = step_with_prob_no_alloc(mut ep, 0.05f32, frame)
+        assert a == .Idle
+    }
+
+    // 10 frames of speech (tagged 100.0)
+    let speech_frame: [f32; 512] = [100.0f32; 512]
+    let started = step_with_prob_no_alloc(mut ep, 0.9f32, speech_frame)
+    assert started == .SpeechStarted
+    for _ in 1u64..10 {
+        let a = step_with_prob_no_alloc(mut ep, 0.85f32, speech_frame)
+        assert a == .InSpeech
+    }
+
+    // 3 frames of silence -> still in speech hangover
+    let sil_frame: [f32; 512] = [0.0f32; 512]
+    for _ in 0u64..3 {
+        let a = step_with_prob_no_alloc(mut ep, 0.1f32, sil_frame)
+        assert a == .InSpeech
+    }
+
+    // 4th silence frame -> closes segment!
+    let done = step_with_prob_no_alloc(mut ep, 0.1f32, sil_frame)
+    match done {
+        .SegmentReady { samples, duration_ms, speech_ms, truncated } => {
+            // 4 pre-roll + 10 speech + 4 silence = 18 frames * 512 = 9216 samples
+            assert samples == 18u64 * 512u64
+            assert duration_ms == 576u64
+            assert speech_ms == 320u64
+            assert !truncated
+        }
+        _ => assert false
+    }
+
+    // Verify pre-roll preserved the LAST 4 idle frames (tags 3.0, 4.0, 5.0, 6.0) in exact order
+    let seg = ep.segment_view()
+    assert seg.len() == 18u64 * 512u64
+    assert seg[0] == 3.0f32
+    assert seg[512] == 4.0f32
+    assert seg[1024] == 5.0f32
+    assert seg[1536] == 6.0f32
+    assert seg[2048] == 100.0f32
+}
+
+test "short noise bursts below min_speech_ms are discarded" {
+    let cfg = Config {
+        pre_roll_ms: 64u64,
+        min_speech_ms: 300u64,  // 10 frames
+        min_silence_ms: 96u64,  // 3 frames
+    }
+    let ep = WakeEndpointer.new(cfg)
+    let f: [f32; 512] = [0.1f32; 512]
+    assert step_with_prob_no_alloc(mut ep, 0.9f32, f) == .SpeechStarted
+    assert step_with_prob_no_alloc(mut ep, 0.8f32, f) == .InSpeech
+    assert step_with_prob_no_alloc(mut ep, 0.1f32, f) == .InSpeech
+    assert step_with_prob_no_alloc(mut ep, 0.1f32, f) == .InSpeech
+    assert step_with_prob_no_alloc(mut ep, 0.1f32, f) == .SpeechDiscarded
+    assert ep.segment_len() == 0u64
+}
+
+test "continuous speech hits max_speech_ms cap and sets truncated true" {
+    let cfg = Config {
+        pre_roll_ms: 64u64,
+        min_speech_ms: 96u64,
+        min_silence_ms: 128u64,
+        max_speech_ms: 320u64, // 10 frames
+    }
+    let ep = WakeEndpointer.new(cfg)
+    let f: [f32; 512] = [0.2f32; 512]
+    assert step_with_prob_no_alloc(mut ep, 0.9f32, f) == .SpeechStarted
+    for _ in 1u64..9 {
+        assert step_with_prob_no_alloc(mut ep, 0.9f32, f) == .InSpeech
+    }
+    let capped = step_with_prob_no_alloc(mut ep, 0.9f32, f)
+    match capped {
+        .SegmentReady { samples, truncated, .. } => {
+            assert samples == 10u64 * 512u64
+            assert truncated
+        }
+        _ => assert false
+    }
+}
+
+test "flush closes an active segment at end of offline stream" {
+    let cfg = Config {
+        pre_roll_ms: 64u64,
+        min_speech_ms: 128u64, // 4 frames
+        min_silence_ms: 400u64,
+    }
+    let ep = WakeEndpointer.new(cfg)
+    let f: [f32; 512] = [0.3f32; 512]
+    assert ep.step_with_prob(0.9f32, f) == .SpeechStarted
+    for _ in 0u64..5 { assert ep.step_with_prob(0.9f32, f) == .InSpeech }
+    match ep.flush() {
+        .SegmentReady { samples, truncated, .. } => {
+            assert samples == 6u64 * 512u64
+            assert !truncated
+        }
+        _ => assert false
+    }
+}

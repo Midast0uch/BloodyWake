@@ -1,0 +1,122 @@
+namespace silero
+
+/// One audio stream through the Silero VAD 16 kHz network: 1,280 bytes of state.
+/// The weights are read-only constants shared by every `Vad`. Steps make no heap allocations.
+pub struct Vad {
+    priv ctx: [f32; 64]
+    priv h: [f32; 128]
+    priv c: [f32; 128]
+}
+
+/// A new stream: context, LSTM state, and cell state at zero.
+pub fn Vad.new() -> Vad {
+    Vad { ctx: [0.0; 64], h: [0.0; 128], c: [0.0; 128] }
+}
+
+/// Start a new stream on the same value.
+pub fn Vad.reset(mut v: Vad) {
+    for i in 0u64..64 { v.ctx[i] = 0.0 }
+    for i in 0u64..128 {
+        v.h[i] = 0.0
+        v.c[i] = 0.0
+    }
+}
+
+/// The speech probability of the next 512 samples (32 ms at 16 kHz), scaled to [-1, 1).
+pub fn Vad.step(mut v: Vad, pcm: [f32; 512]) -> f32 {
+    let p: [f32; 640] = [0.0; 640]
+    frame_input(v.ctx, pcm, mut p)
+    for i in 0u64..64 { v.ctx[i] = pcm[448 + i] }
+    let mag: [f32; 516] = [0.0; 516]
+    stft(p, mut mag)
+    let y1: [f32; 512] = [0.0; 512]
+    conv1(mag, mut y1)
+    let y2: [f32; 128] = [0.0; 128]
+    conv2(y1, mut y2)
+    let y3: [f32; 64] = [0.0; 64]
+    conv3(y2, mut y3)
+    let e: [f32; 128] = [0.0; 128]
+    conv4(y3, mut e)
+    let g: [f32; 512] = [0.0; 512]
+    lstm(e, mut v.h, mut v.c, mut g)
+    decoder(v.h)
+}
+
+/// The speech probability of the next 512 PCM16 samples: exactly 1,024 little-endian bytes.
+pub fn Vad.step_i16(mut v: Vad, pcm: [u8]) -> f32 {
+    let x: [f32; 512] = [0.0; 512]
+    pcm16_to_f32(pcm, 0, mut x)
+    v.step(x)
+}
+
+/// x[i] = sample i of the 1,024 bytes at `at`, divided by 32,768.
+pub fn pcm16_to_f32(bytes: [u8], at: u64, mut x: [f32; 512]) {
+    let scale = std.simd.f32x8.splat(0.000030517578125)
+    for i in 0u64..64 {
+        let s = std.simd.i16x8.load(bytes, at + i * 16)
+        std.simd.f32x8.store_slice(std.simd.i32x8.widen_i16(s).to_f32() * scale, mut x, i * 8)
+    }
+}
+
+/// p = concat(ctx, pcm), then the last 64 samples reflected: p[576 + i] = p[574 - i].
+priv fn frame_input(ctx: [f32; 64], pcm: [f32; 512], mut p: [f32; 640]) {
+    for i in 0u64..64 { p[i] = ctx[i] }
+    for i in 0u64..512 { p[64 + i] = pcm[i] }
+    for i in 0u64..64 { p[576 + i] = p[574 - i] }
+}
+
+/// conv3 (64 rows, stride 2, one output step): y3 = relu(B3 + W1 x0 + W2 x1).
+@inline(never)
+priv fn conv3(x: [f32; 128], mut y3: [f32; 64]) {
+    load_bias(B3, 0, mut y3)
+    panel2(C3, x[0..64], x[64..128], mut y3)
+    for i in 0u64..8 { relu8(std.simd.f32x8.load_slice(y3, i * 8), mut y3, i * 8) }
+}
+
+/// conv4 (128 rows, one input step): e = relu(B4 + W1 x).
+@inline(never)
+priv fn conv4(y3: [f32; 64], mut e: [f32; 128]) {
+    for p in 0u64..2 {
+        let s: [f32; 64] = [0.0; 64]
+        load_bias(B4, p * 256, mut s)
+        let w: [u8] = C4[p * 16384..(p + 1) * 16384]
+        panel1(w, y3, mut s)
+        for i in 0u64..8 { relu8(std.simd.f32x8.load_slice(s, i * 8), mut e, p * 64 + i * 8) }
+    }
+}
+
+/// LSTM cell: g = (Wih e + bih) + (Whh h + bhh), gates i, f, g, o; updates h and c in place.
+@inline(never)
+priv fn lstm(e: [f32; 128], mut h: [f32; 128], mut c: [f32; 128], mut g: [f32; 512]) {
+    for p in 0u64..8 {
+        let acc: [f32; 64] = [0.0; 64]
+        for i in 0u64..8 {
+            let s = std.simd.f32x8.load(BI, p * 256 + i * 32) + std.simd.f32x8.load(BH, p * 256 + i * 32)
+            std.simd.f32x8.store_slice(s, mut acc, i * 8)
+        }
+        panel2(LS[p * 65536..(p + 1) * 65536], e, h, mut acc)
+        for i in 0u64..64 { g[p * 64 + i] = acc[i] }
+    }
+    for i in 0u64..16 {
+        let at = i * 8
+        let gi = sigm8(std.simd.f32x8.load_slice(g, at))
+        let gf = sigm8(std.simd.f32x8.load_slice(g, 128 + at))
+        let gc = tanh8(std.simd.f32x8.load_slice(g, 256 + at))
+        let go = sigm8(std.simd.f32x8.load_slice(g, 384 + at))
+        let cn = gf * std.simd.f32x8.load_slice(c, at) + gi * gc
+        std.simd.f32x8.store_slice(cn, mut c, at)
+        std.simd.f32x8.store_slice(go * tanh8(cn), mut h, at)
+    }
+}
+
+/// out = sigmoid(Wd . relu(h) + bd).
+priv fn decoder(h: [f32; 128]) -> f32 {
+    let s = std.simd.f32x8.splat(0.0)
+    for i in 0u64..16 {
+        let r = std.simd.f32x8.max(std.simd.f32x8.load_slice(h, i * 8), std.simd.f32x8.splat(0.0))
+        s = std.simd.f32x8.fma(r, std.simd.f32x8.load(DW, i * 32), s)
+    }
+    let rd = std.bytes.Reader.new(DB)
+    let z = s.reduce_add() + std.f32.from_bits(rd.u32_le() ?? 0)
+    1.0 / (1.0 + std.f32.exp(-z))
+}

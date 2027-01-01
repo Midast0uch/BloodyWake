@@ -1,0 +1,100 @@
+namespace silero
+
+// The STFT of one step: 4 Hann windows of 256 samples, hop 128, magnitude of bins 0..128.
+// The 4 windows ride in the 4 lanes of f32x4, so the FFT needs no shuffles and the output is
+// already the [129 freq][4 time] layout that conv1 reads. Each 256-point real DFT is a 128-point
+// complex FFT (even samples real, odd samples imaginary) and one split pass.
+
+/// One Stockham radix-4 pass over 128 complex points, 4 windows per SIMD lane.
+@inline
+priv fn pass4(x: [f32; 1024], mut y: [f32; 1024], n: u64, s: u64) {
+    let m = n / 4
+    for p in 0u64..m {
+        let w1r = std.simd.f32x4.splat(TW[2 * p * s])
+        let w1i = std.simd.f32x4.splat(TW[2 * p * s + 1])
+        let w2r = std.simd.f32x4.splat(TW[4 * p * s])
+        let w2i = std.simd.f32x4.splat(TW[4 * p * s + 1])
+        let w3r = std.simd.f32x4.splat(TW[6 * p * s])
+        let w3i = std.simd.f32x4.splat(TW[6 * p * s + 1])
+        for q in 0u64..s {
+            let i0 = 8 * (q + s * p)
+            let i1 = 8 * (q + s * (p + m))
+            let i2 = 8 * (q + s * (p + 2 * m))
+            let i3 = 8 * (q + s * (p + 3 * m))
+            let ar = std.simd.f32x4.load_slice(x, i0)
+            let ai = std.simd.f32x4.load_slice(x, i0 + 4)
+            let br = std.simd.f32x4.load_slice(x, i1)
+            let bi = std.simd.f32x4.load_slice(x, i1 + 4)
+            let cr = std.simd.f32x4.load_slice(x, i2)
+            let ci = std.simd.f32x4.load_slice(x, i2 + 4)
+            let dr = std.simd.f32x4.load_slice(x, i3)
+            let di = std.simd.f32x4.load_slice(x, i3 + 4)
+            let acr = ar + cr
+            let aci = ai + ci
+            let sacr = ar - cr
+            let saci = ai - ci
+            let bdr = br + dr
+            let bdi = bi + di
+            let jr = bi - di
+            let ji = dr - br
+            let o = 8 * (q + s * 4 * p)
+            let t = 8 * s
+            std.simd.f32x4.store_slice(acr + bdr, mut y, o)
+            std.simd.f32x4.store_slice(aci + bdi, mut y, o + 4)
+            let ur = sacr + jr
+            let ui = saci + ji
+            std.simd.f32x4.store_slice(ur * w1r - ui * w1i, mut y, o + t)
+            std.simd.f32x4.store_slice(ur * w1i + ui * w1r, mut y, o + t + 4)
+            let vr = acr - bdr
+            let vi = aci - bdi
+            std.simd.f32x4.store_slice(vr * w2r - vi * w2i, mut y, o + 2 * t)
+            std.simd.f32x4.store_slice(vr * w2i + vi * w2r, mut y, o + 2 * t + 4)
+            let zr = sacr - jr
+            let zi = saci - ji
+            std.simd.f32x4.store_slice(zr * w3r - zi * w3i, mut y, o + 3 * t)
+            std.simd.f32x4.store_slice(zr * w3i + zi * w3r, mut y, o + 3 * t + 4)
+        }
+    }
+}
+
+/// mag[k * 4 + t] = |DFT256(hann * p[128t .. 128t + 256])[k]| for k in 0..129, t in 0..4.
+@inline(never)
+priv fn stft(p: [f32; 640], mut mag: [f32; 516]) {
+    let a: [f32; 1024] = [0.0; 1024]
+    let b: [f32; 1024] = [0.0; 1024]
+    for n in 0u64..256 {
+        let g = std.simd.f32x4.from_array([p[n], p[128 + n], p[256 + n], p[384 + n]])
+        std.simd.f32x4.store_slice(g * std.simd.f32x4.splat(HANN[n]), mut a, 4 * n)
+    }
+    pass4(a, mut b, 128, 1)
+    pass4(b, mut a, 32, 4)
+    pass4(a, mut b, 8, 16)
+    // Final radix-2 pass, s = 64: its twiddles are all 1.
+    for q in 0u64..64 {
+        for k in 0u64..2 {
+            let x0 = std.simd.f32x4.load_slice(b, 8 * q + 4 * k)
+            let x1 = std.simd.f32x4.load_slice(b, 8 * (q + 64) + 4 * k)
+            std.simd.f32x4.store_slice(x0 + x1, mut a, 8 * q + 4 * k)
+            std.simd.f32x4.store_slice(x0 - x1, mut a, 8 * (q + 64) + 4 * k)
+        }
+    }
+    // Split the complex result Z into the real DFT: X[k] = E[k] + w^k O[k], w = exp(-2 pi i / 256).
+    let half = std.simd.f32x4.splat(0.5)
+    for k in 0u64..129 {
+        let i = 8 * (k & 127)
+        let j = 8 * ((128 - k) & 127)
+        let zr = std.simd.f32x4.load_slice(a, i)
+        let zi = std.simd.f32x4.load_slice(a, i + 4)
+        let yr = std.simd.f32x4.load_slice(a, j)
+        let yi = std.simd.f32x4.load_slice(a, j + 4)
+        let er = (zr + yr) * half
+        let ei = (zi - yi) * half
+        let or = (zi + yi) * half
+        let oi = (yr - zr) * half
+        let wr = std.simd.f32x4.splat(RT[2 * k])
+        let wi = std.simd.f32x4.splat(RT[2 * k + 1])
+        let xr = er + or * wr - oi * wi
+        let xi = ei + or * wi + oi * wr
+        std.simd.f32x4.store_slice((xr * xr + xi * xi).sqrt(), mut mag, 4 * k)
+    }
+}

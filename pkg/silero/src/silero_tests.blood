@@ -1,0 +1,136 @@
+namespace silero
+
+/// Every element of `got` is within 1e-4 of `want`, relative to the largest value in `want`.
+priv fn check_layer(got: [f32], want: [f32]) {
+    assert got.len() == want.len()
+    let big: f32 = 0.0
+    for i in 0u64..want.len() { big = std.f32.max(big, std.f32.abs(want[i])) }
+    let worst: f32 = 0.0
+    for i in 0u64..want.len() { worst = std.f32.max(worst, std.f32.abs(got[i] - want[i])) }
+    assert worst <= 0.0001 * std.f32.max(big, 1.0e-30)
+}
+
+/// Feed each layer the golden input of that layer and compare its output to the golden output.
+priv fn check_golden_frame(ctx: [f32; 64], h: [f32; 128], c: [f32; 128], pcm: [f32; 512], s: [f32; 516], y1: [f32; 512], y2: [f32; 128], y3: [f32; 64], e: [f32; 128], g: [f32; 512], cn: [f32; 128], hn: [f32; 128], out: [f32; 1]) {
+    let p: [f32; 640] = [0.0; 640]
+    frame_input(ctx, pcm, mut p)
+    let mag: [f32; 516] = [0.0; 516]
+    stft(p, mut mag)
+    check_layer(mag, s)
+    let a1: [f32; 512] = [0.0; 512]
+    conv1(s, mut a1)
+    check_layer(a1, y1)
+    let a2: [f32; 128] = [0.0; 128]
+    conv2(y1, mut a2)
+    check_layer(a2, y2)
+    let a3: [f32; 64] = [0.0; 64]
+    conv3(y2, mut a3)
+    check_layer(a3, y3)
+    let a4: [f32; 128] = [0.0; 128]
+    conv4(y3, mut a4)
+    check_layer(a4, e)
+    let h2 = h
+    let c2 = c
+    let a5: [f32; 512] = [0.0; 512]
+    lstm(e, mut h2, mut c2, mut a5)
+    check_layer(a5, g)
+    check_layer(c2, cn)
+    check_layer(h2, hn)
+    let d = decoder(hn)
+    assert std.f32.abs(d - out[0]) <= 0.00001
+    // The whole step, chained from the golden state, lands within the parity gate.
+    let v = Vad { ctx: ctx, h: h, c: c }
+    assert std.f32.abs(v.step(pcm) - out[0]) <= 0.00001
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_no_alloc(mut v: Vad, pcm: [f32; 512]) -> f32 { v.step(pcm) }
+
+@budget(max_heap_allocs: 0)
+priv fn step_i16_no_alloc(mut v: Vad, pcm: [u8]) -> f32 { v.step_i16(pcm) }
+
+test "Vad.step makes no heap allocations and silence is not speech" {
+    let v = Vad.new()
+    let pcm: [f32; 512] = [0.0; 512]
+    let p: f32 = 1.0
+    for i in 0u64..20 { p = step_no_alloc(mut v, pcm) }
+    assert p < 0.1
+}
+
+test "Vad.step_i16 makes no heap allocations on 1024-byte PCM16 frames" {
+    let v = Vad.new()
+    let pcm: [u8; 1024] = [0u8; 1024]
+    let p: f32 = 1.0
+    for _ in 0u64..20 { p = step_i16_no_alloc(mut v, pcm) }
+    assert p < 0.1
+}
+
+test "Vad.reset returns the stream to its first-frame answer" {
+    let v = Vad.new()
+    let first = v.step(G100_PCM)
+    let _ = v.step(G1000_PCM)
+    v.reset()
+    assert v.step(G100_PCM) == first
+}
+
+test "Vad.step_i16 equals Vad.step on the same samples" {
+    let bytes = std.bytes.Bytes.with_capacity(1024)
+    let x: [f32; 512] = [0.0; 512]
+    for i in 0u64..512 {
+        let s: i64 = (i.to_i64() * 977) % 65536 - 32768
+        bytes.push_u16_le((s + 65536).to_u64().to_u16() )
+        x[i] = s.to_f32() / 32768.0
+    }
+    let a = Vad.new()
+    let b = Vad.new()
+    assert a.step_i16(bytes.view_of()) == b.step(x)
+}
+
+test "weights are baked at the planned sizes" {
+    assert C1.len() + C2.len() + C3.len() + C4.len() + LS.len() + B1.len() + B2.len() + B3.len() + B4.len() + BI.len() + BH.len() + DW.len() + DB.len() == 892420
+    assert MODEL_VERSION == "v6.3"
+    assert std.mem.size_of<Vad>() == 1280
+}
+
+test "tanh8 stays finite and saturates on huge inputs" {
+    let t = tanh8(std.simd.f32x8.from_array([-1.0e30, -100.0, -40.0, -1.0, 0.0, 1.0, 40.0, 3.0e38]))
+    assert t.lane(0) == -1.0 && t.lane(7) == 1.0
+    assert t.lane(4) == 0.0
+    assert std.f32.abs(t.lane(3) + 0.7615942) < 0.000001
+}
+
+priv fn speech_run() -> Vec<f32> {
+    // 10 frames of silence, 20 of speech, 10 of silence: 640 ms of speech starting at sample 5120.
+    let p: Vec<f32> = []
+    for i in 0u64..40 { p.push(if i >= 10 && i < 30 { 0.9 } else { 0.05 }) }
+    p
+}
+
+test "segments pads one speech run by 30 ms on each side" {
+    let p = speech_run()
+    let s = segments(p.view_of(), 40 * 512, Options {})
+    assert s.len() == 1
+    assert s[0].start == 5120 - 480 && s[0].end == 15360 + 480
+}
+
+test "segments drops speech shorter than the minimum" {
+    let p = speech_run()
+    let s = segments(p.view_of(), 40 * 512, Options { min_speech_ms: 700 })
+    assert s.len() == 0
+}
+
+test "Events reports a start at once and an end after the silence" {
+    let p = speech_run()
+    let e = Events.new(Options {})
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    for x in p {
+        match e.push(x) {
+            .Some(.Start(s)) => starts.push(s)
+            .Some(.End(s)) => ends.push(s)
+            .None => {}
+        }
+    }
+    assert starts.len() == 1 && starts[0] == 11 * 512 - 480 - 512
+    assert ends.len() == 1 && ends[0] == 31 * 512 + 480 - 512
+}

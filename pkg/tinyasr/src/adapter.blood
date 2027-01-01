@@ -1,0 +1,141 @@
+//! Direct TinyASR wrapper for short VAD-segmented utterances (no redundant Silero GGUF).
+namespace tiny
+
+/// Four threads: more add handover time to short wake-word clips.
+pub const DEFAULT_THREADS: u64 = 4u64
+/// Default beam width (4 matches upstream; 1 is greedy and fastest).
+pub const DEFAULT_BEAM: u64 = 4u64
+/// Trailing zero-padding appended before `Model.full` so Zipformer lookahead (~320 ms)
+/// flushes the final syllable cleanly.
+pub const DEFAULT_TRAILING_SILENCE_SAMPLES: u64 = 8000u64
+
+pub struct Word {
+    pub text: str
+    pub start: f64
+    pub end: f64
+    pub join: bool
+}
+
+/// Is this the start of a TZF pack, or of a gzipped one?
+pub fn is_pack(head: [u8]) -> bool {
+    head.len() >= 4 && ((head[0] == 'T' && head[1] == 'Z' && head[2] == 'F') || (head[0] == 0x1f && head[1] == 0x8b))
+}
+
+priv fn unpacked(move file: Vec<u8>) -> Vec<u8> fails { asr.Error } {
+    if file.len() < 2 || file[0] != 0x1f { return file }
+    std.compress.gzip.decompress(file, 256 << 20) catch {
+        _ => fail asr.Error { kind: .LoadFailed, message: "tinyasr: damaged gzip model file" }
+    }
+}
+
+priv fn codes(langs: [tiny.langs.Lang]) -> Vec<str> {
+    [l.code.clone() for l in langs]
+}
+
+/// Inspect language codes in a `.tzf` / `.tzf.gz` pack without loading weights.
+pub fn inspect(move pack: Vec<u8>) -> Vec<str> fails { asr.Error } {
+    let file = unpacked(move pack)?
+    let w = tiny.tensors.Tensors.parse(move file) catch {
+        e => fail asr.Error { kind: .LoadFailed, message: e.why }
+    }
+    let langs = try {
+        tiny.langs.load(w, w.setting("n_langs", 1, 256)?)?
+    } catch {
+        e => fail asr.Error { kind: .LoadFailed, message: e.why }
+    }
+    codes(langs)
+}
+
+pub fn joined(ws: [Word]) -> str {
+    let out = ""
+    for w in ws {
+        if !w.join && !out.is_empty() { out.push(" ") }
+        out.push(w.text)
+    }
+    out
+}
+
+/// Pure-Blood TinyASR model ready to transcribe short 16 kHz mono float32 speech segments.
+pub struct WakeModel {
+    pub model: tiny.model.Model
+    pub lang_idx: u64
+    pub language: str
+    pub beam: u64 = DEFAULT_BEAM
+    pub threads: u64 = DEFAULT_THREADS
+    pub trailing_silence_samples: u64 = DEFAULT_TRAILING_SILENCE_SAMPLES
+}
+
+priv fn find_language(langs: [tiny.langs.Lang], code: str) -> Option<u64> {
+    for i in 0u64..langs.len() {
+        if std.text.eq_ignore_ascii_case(langs[i].code, code) { return .Some(i) }
+    }
+    .None
+}
+
+/// Load a `.tzf` or `.tzf.gz` pack and lock decoding to `language` (e.g. `"en"`).
+pub fn WakeModel.load(move pack: Vec<u8>, language: str, beam: u64) -> WakeModel needs { std.tasks.Tasks } fails { asr.Error } {
+    let file = unpacked(move pack)?
+    let model = provide { tiny.par.Few(DEFAULT_THREADS) } {
+        tiny.model.Model.load(move file) catch {
+            e => fail asr.Error { kind: .LoadFailed, message: e.why }
+        }
+    }
+    let known = std.text.join(codes(model.langs), ", ")
+    let idx: u64 = 0u64
+    if language.is_empty() {
+        if model.langs.len() > 1 {
+            fail asr.Error {
+                kind: .UnsupportedLanguage,
+                message: "tinyasr: multi-language pack requires language ($known)",
+            }
+        }
+    } else {
+        idx = find_language(model.langs, language) ?? fail asr.Error {
+            kind: .UnsupportedLanguage,
+            message: "tinyasr: unsupported language '$language' (pack has: $known)",
+        }
+    }
+    let chosen_beam = if beam == 0 { DEFAULT_BEAM } else { beam }
+    let lang_code = model.langs[idx].code.clone()
+    WakeModel {
+        model,
+        lang_idx: idx,
+        language: lang_code,
+        beam: chosen_beam,
+    }
+}
+
+pub fn WakeModel.languages(m: WakeModel) -> Vec<str> { codes(m.model.langs) }
+
+/// Transcribe a short 16 kHz mono float32 segment directly via `tiny.model.Model.full`.
+pub fn WakeModel.transcribe(m: WakeModel, pcm16k_f32: [f32]) -> asr.Result needs { std.tasks.Tasks } {
+    if pcm16k_f32.len() == 0 {
+        return asr.Result { text: "", decode_ns: 0u64 }
+    }
+    let t0 = std.perf.now_ns()
+    let pad = m.trailing_silence_samples
+    let buf = Vec.with_capacity<f32>(pcm16k_f32.len() + pad)
+    for s in pcm16k_f32 { buf.push(s) }
+    for _ in 0u64..pad { buf.push(0.0f32) }
+
+    let toks = provide { tiny.par.Few(m.threads) } {
+        m.model.full(buf.view_of(), m.lang_idx, m.beam)
+    }
+    let l = m.model.langs[m.lang_idx]
+    let raw_words = tiny.text.words(m.model.pieces, toks, 0.0)
+    let words = tiny.text.units(tiny.text.balance_quotes(raw_words), l.units)
+    let out = ""
+    for w in words {
+        if !w.join && !out.is_empty() { out.push(" ") }
+        out.push(tiny.text.show_quotes(w.w, l))
+    }
+    let dt = std.perf.now_ns() - t0
+    asr.Result { text: out, decode_ns: dt }
+}
+
+/// `asr.Engine` service layer backed by a loaded `WakeModel`.
+pub layer AsrLayer(model: WakeModel): asr.Engine needs { std.tasks.Tasks } {
+    fn transcribe(pcm16k_f32: [f32]) -> asr.Result fails { asr.Error } {
+        model.transcribe(pcm16k_f32)
+    }
+}

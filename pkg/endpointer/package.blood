@@ -1,0 +1,7 @@
+Package {
+    name: "endpointer"
+    caps: []
+    deps: [
+        Dep { name: "silero", caps: [] }
+    ]
+}

@@ -1,0 +1,255 @@
+namespace silero
+
+// Speech segments from probabilities: a line-by-line port of get_speech_timestamps_from_probs and
+// VADIterator from Silero VAD v6.3 (utils_vad.py), at 16 kHz with 512-sample frames. Sample
+// positions are integers and thresholds are f64, as in the Python code, so every comparison
+// gives the same answer.
+
+/// The options of get_speech_timestamps, with the official defaults.
+pub struct Options {
+    /// Speech starts at a probability at or above this.
+    pub threshold: f64 = 0.5
+    /// Speech ends below this. `.None` means max(threshold - 0.15, 0.01).
+    pub neg_threshold: Option<f64> = .None
+    pub min_speech_ms: u64 = 250
+    /// Longer segments are cut. Infinity means never.
+    pub max_speech_s: f64 = std.f64.INFINITY
+    pub min_silence_ms: u64 = 100
+    pub speech_pad_ms: u64 = 30
+    pub min_silence_at_max_speech_ms: u64 = 98
+    pub use_max_poss_sil_at_max_speech: bool = true
+}
+
+/// A speech segment in samples: [start, end).
+@derive(Copy, Eq)
+pub struct Segment {
+    pub start: u64
+    pub end: u64
+}
+
+priv fn ms_samples(ms: u64) -> f64 { 16000.0 * ms.to_f64() / 1000.0 }
+
+priv fn neg_of(o: Options) -> f64 {
+    if o.neg_threshold is .Some(t) { return t }
+    std.f64.max(o.threshold - 0.15, 0.01)
+}
+
+/// Python's floor division by 2.
+priv fn half_floor(x: i64) -> i64 {
+    if x >= 0 { x / 2 } else { -((-x + 1) / 2) }
+}
+
+/// Python's int() of a float: truncate toward zero.
+priv fn trunc(x: f64) -> i64 { x.to_i64() }
+
+/// Speech segments of `probs` (one per 512 samples) over `samples` samples of 16 kHz audio.
+pub fn segments(probs: [f32], samples: u64, o: Options) -> Vec<Segment> {
+    let audio_len = samples.to_i64()
+    let threshold = o.threshold
+    let neg = neg_of(o)
+    let min_speech = ms_samples(o.min_speech_ms)
+    let pad = ms_samples(o.speech_pad_ms)
+    let max_speech = 16000.0 * o.max_speech_s - 512.0 - 2.0 * pad
+    let min_silence = ms_samples(o.min_silence_ms)
+    let min_sil_at_max = ms_samples(o.min_silence_at_max_speech_ms)
+    let use_max = o.use_max_poss_sil_at_max_speech
+
+    let triggered = false
+    let starts: Vec<i64> = []
+    let ends: Vec<i64> = []
+    // current_speech: empty, or holding a start
+    let has_cur = false
+    let cur_start: i64 = 0
+    let temp_end: i64 = 0
+    let prev_end: i64 = 0
+    let next_start: i64 = 0
+    let pe_end: Vec<i64> = []
+    let pe_dur: Vec<i64> = []
+
+    for i in 0u64..probs.len() {
+        let p = probs[i].to_f64()
+        let cur = 512 * i.to_i64()
+
+        // Speech returns after a temp_end: record the silence if long enough, clear temp_end.
+        if p >= threshold && temp_end != 0 {
+            let sil = cur - temp_end
+            if sil.to_f64() > min_sil_at_max {
+                pe_end.push(temp_end)
+                pe_dur.push(sil)
+            }
+            temp_end = 0
+            if next_start < prev_end { next_start = cur }
+        }
+
+        // Start of speech.
+        if p >= threshold && !triggered {
+            triggered = true
+            has_cur = true
+            cur_start = cur
+            continue
+        }
+
+        // Maximum speech length reached: decide where to cut.
+        if triggered && (cur - cur_start).to_f64() > max_speech {
+            if use_max && pe_end.len() > 0 {
+                // The longest silence; the first one on equal length, as Python's max().
+                let best: u64 = 0
+                for k in 1u64..pe_dur.len() {
+                    if pe_dur[k] > pe_dur[best] { best = k }
+                }
+                prev_end = pe_end[best]
+                let dur = pe_dur[best]
+                starts.push(cur_start)
+                ends.push(prev_end)
+                has_cur = false
+                next_start = prev_end + dur
+                if next_start < prev_end + cur {
+                    has_cur = true
+                    cur_start = next_start
+                } else {
+                    triggered = false
+                }
+                prev_end = 0
+                next_start = 0
+                temp_end = 0
+                pe_end.clear()
+                pe_dur.clear()
+            } else {
+                if prev_end != 0 {
+                    // Legacy cut: the last valid silence.
+                    starts.push(cur_start)
+                    ends.push(prev_end)
+                    has_cur = false
+                    if next_start < prev_end {
+                        triggered = false
+                    } else {
+                        has_cur = true
+                        cur_start = next_start
+                    }
+                    prev_end = 0
+                    next_start = 0
+                    temp_end = 0
+                    pe_end.clear()
+                    pe_dur.clear()
+                } else {
+                    // No silence to use: cut at the current sample.
+                    starts.push(cur_start)
+                    ends.push(cur)
+                    has_cur = false
+                    if temp_end != 0 || p < neg {
+                        triggered = false
+                    } else {
+                        has_cur = true
+                        cur_start = cur
+                    }
+                    prev_end = 0
+                    next_start = 0
+                    temp_end = 0
+                    pe_end.clear()
+                    pe_dur.clear()
+                    continue
+                }
+            }
+        }
+
+        // Silence while in speech.
+        if p < neg && triggered {
+            if temp_end == 0 { temp_end = cur }
+            let sil_now = cur - temp_end
+            if !use_max && sil_now.to_f64() > min_sil_at_max { prev_end = temp_end }
+            if sil_now.to_f64() < min_silence { continue }
+            if (temp_end - cur_start).to_f64() > min_speech {
+                starts.push(cur_start)
+                ends.push(temp_end)
+            }
+            has_cur = false
+            prev_end = 0
+            next_start = 0
+            temp_end = 0
+            triggered = false
+            pe_end.clear()
+            pe_dur.clear()
+            continue
+        }
+    }
+
+    if has_cur && (audio_len - cur_start).to_f64() > min_speech {
+        starts.push(cur_start)
+        ends.push(audio_len)
+    }
+
+    // Padding: each side grows by the pad, or by half the gap when the gap is short.
+    let n = starts.len()
+    for i in 0u64..n {
+        if i == 0 { starts[0] = trunc(std.f64.max(0.0, starts[0].to_f64() - pad)) }
+        if i != n - 1 {
+            let gap = starts[i + 1] - ends[i]
+            if gap.to_f64() < 2.0 * pad {
+                ends[i] += half_floor(gap)
+                starts[i + 1] = std.num.max(0i64, starts[i + 1] - half_floor(gap))
+            } else {
+                ends[i] = trunc(std.f64.min(audio_len.to_f64(), ends[i].to_f64() + pad))
+                starts[i + 1] = trunc(std.f64.max(0.0, starts[i + 1].to_f64() - pad))
+            }
+        } else {
+            ends[i] = trunc(std.f64.min(audio_len.to_f64(), ends[i].to_f64() + pad))
+        }
+    }
+
+    let out: Vec<Segment> = Vec.with_capacity(n)
+    for i in 0u64..n { out.push(Segment { start: starts[i].to_u64(), end: ends[i].to_u64() }) }
+    out
+}
+
+/// A streaming event in samples.
+@derive(Copy, Eq)
+pub enum Event {
+    Start(u64)
+    End(u64)
+}
+
+/// VADIterator: start and end events as frames arrive. It reports a start at once and has no
+/// minimum speech length, so its segments differ from `segments` on the same audio.
+@derive(Copy)
+pub struct Events {
+    priv threshold: f64
+    priv neg: f64
+    priv min_silence: f64
+    priv pad: f64
+    priv triggered: bool
+    priv temp_end: i64
+    priv current_sample: i64
+    priv last_speech_end: f64
+}
+
+/// Uses `threshold`, `neg_threshold`, `min_silence_ms` and `speech_pad_ms` from `o`.
+pub fn Events.new(o: Options) -> Events {
+    Events {
+        threshold: o.threshold, neg: neg_of(o), min_silence: ms_samples(o.min_silence_ms),
+        pad: ms_samples(o.speech_pad_ms), triggered: false, temp_end: 0, current_sample: 0,
+        last_speech_end: 0.0,
+    }
+}
+
+/// The event, if any, after the probability of the next 512 samples.
+pub fn Events.push(mut e: Events, p: f32) -> Option<Event> {
+    let prob = p.to_f64()
+    e.current_sample += 512
+    if prob >= e.threshold && e.temp_end != 0 { e.temp_end = 0 }
+    if prob >= e.threshold && !e.triggered {
+        e.triggered = true
+        // The left pad never reaches back into the previous segment.
+        let start = std.f64.max(e.last_speech_end, e.current_sample.to_f64() - e.pad - 512.0)
+        return .Some(.Start(std.num.max(0i64, trunc(start)).to_u64()))
+    }
+    if prob < e.neg && e.triggered {
+        if e.temp_end == 0 { e.temp_end = e.current_sample }
+        if (e.current_sample - e.temp_end).to_f64() < e.min_silence { return .None }
+        let end = e.temp_end.to_f64() + e.pad - 512.0
+        e.temp_end = 0
+        e.triggered = false
+        e.last_speech_end = end
+        return .Some(.End(std.num.max(0i64, trunc(end)).to_u64()))
+    }
+    .None
+}

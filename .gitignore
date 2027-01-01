@@ -1,0 +1,18 @@
+# MCM local memory
+.mcm/
+
+# Blood incremental store & caches
+.blood/
+
+# Downloaded model weights
+models/
+
+# Build artifacts
+out/
+
+# Generated WAV files (keep small committed fixtures under fixtures/)
+*.wav
+!fixtures/*.wav
+
+# macOS Finder metadata
+.DS_Store

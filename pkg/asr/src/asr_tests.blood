@@ -1,0 +1,30 @@
+namespace asr
+
+test "FakeFixed returns the configured transcript" {
+    provide { FakeFixed("hey jarvis") } {
+        let r = Engine.transcribe([0.0f32, 0.1f32, -0.1f32])?
+        assert r.text == "hey jarvis"
+        assert r.decode_ns == 0u64
+    }
+}
+
+test "FakeFail returns the configured error" {
+    provide { FakeFail(.DecodeFailed, "simulated failure") } {
+        let caught = try {
+            let _ = Engine.transcribe([0.0f32])?
+            false
+        } catch {
+            Error { kind, message } => kind == .DecodeFailed && message == "simulated failure"
+        }
+        assert caught
+    }
+}
+
+test "FakeByEnergy separates quiet and loud segments" {
+    provide { FakeByEnergy("", "hey jarvis", 0.2f32) } {
+        let quiet = Engine.transcribe([0.01f32, -0.01f32, 0.01f32, -0.01f32])?
+        let loud = Engine.transcribe([0.5f32, -0.5f32, 0.5f32, -0.5f32])?
+        assert quiet.text == ""
+        assert loud.text == "hey jarvis"
+    }
+}

@@ -1,0 +1,72 @@
+namespace matcher
+
+test "normalize strips punctuation, lowercases, and collapses spaces" {
+    assert normalize("  Hey,   Jarvis!!  ") == "hey jarvis"
+    assert normalize("What's up...   JARVIS?") == "whats up jarvis"
+    assert normalize("   ...   ") == ""
+}
+
+test "edit_distance computes exact Levenshtein distances" {
+    assert edit_distance("hey jarvis", "hey jarvis") == 0u64
+    assert edit_distance("hey jarvis", "hey jarvas") == 1u64
+    assert edit_distance("kitten", "sitting") == 3u64
+}
+
+test "exact, alias, substring, and bounded fuzzy matches work" {
+    let m = Matcher.new(Config {
+        phrases: ["Hey Jarvis"],
+        aliases: ["a jarvis"],
+        max_edit_distance: 1u64,
+        cooldown_ms: 1000u64,
+    })
+
+    // Exact match with punctuation
+    match m.check("Hey, Jarvis!", 1000u64) {
+        .Matched { phrase, edit_distance, .. } => {
+            assert phrase == "Hey Jarvis"
+            assert edit_distance == 0u64
+        }
+        _ => assert false
+    }
+
+    // Cooldown suppresses immediate repeat
+    match m.check("Hey Jarvis", 1500u64) {
+        .SuppressedCooldown { remaining_ms, .. } => assert remaining_ms == 500u64
+        _ => assert false
+    }
+
+    // Alias match after cooldown
+    match m.check("A Jarvis", 2500u64) {
+        .Matched { phrase, matched_candidate, edit_distance, .. } => {
+            assert phrase == "Hey Jarvis"
+            assert matched_candidate == "a jarvis"
+            assert edit_distance == 0u64
+        }
+        _ => assert false
+    }
+
+    // Bounded fuzzy match inside longer utterance
+    match m.check("uh hey jarvas please", 4000u64) {
+        .Matched { phrase, edit_distance, .. } => {
+            assert phrase == "Hey Jarvis"
+            assert edit_distance == 1u64
+        }
+        _ => assert false
+    }
+
+    // Negative phrase does not match
+    match m.check("Turn off the lights", 6000u64) {
+        .NoMatch { normalized } => assert normalized == "turn off the lights"
+        _ => assert false
+    }
+}
+
+test "silence and hallucination guards reject noise transcripts" {
+    let m = Matcher.new(Config { phrases: ["Hey Jarvis"] })
+    assert m.check("   ...  ", 100u64) == .RejectedEmpty
+    assert m.check("a", 200u64) == .RejectedEmpty
+    match m.check("Thank you.", 300u64) {
+        .RejectedHallucination { normalized } => assert normalized == "thank you"
+        _ => assert false
+    }
+}

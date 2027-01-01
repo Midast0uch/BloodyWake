@@ -1,0 +1,8 @@
+Package {
+    name: "tinyasr"
+    caps: [.Scheduler]
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "asr", caps: [] }
+    ]
+}

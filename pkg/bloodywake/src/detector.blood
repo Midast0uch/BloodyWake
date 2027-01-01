@@ -1,0 +1,212 @@
+//! Embeddable BloodyWake library API (no `main()`).
+//! Wires `silero` -> `endpointer` -> `asr.Engine` -> `matcher` with zero host capabilities.
+namespace bloodywake
+
+pub struct Config {
+    pub endpointer: endpointer.Config = endpointer.Config {}
+    pub matcher: matcher.Config
+    /// When true, emit `.Transcript(...)` events even when a decoded segment does not match.
+    pub emit_non_matches: bool = false
+    /// When true, emit `.SpeechStarted` and `.SpeechDiscarded` lifecycle events.
+    pub emit_vad_events: bool = false
+}
+
+pub struct WakeEvent {
+    pub phrase: str
+    pub matched_candidate: str
+    pub transcript: str
+    pub normalized: str
+    pub edit_distance: u64
+    pub timestamp_ms: u64
+    pub segment_ms: u64
+    pub speech_ms: u64
+    pub decode_ns: u64
+    pub truncated: bool
+}
+
+pub struct TranscriptEvent {
+    pub transcript: str
+    pub normalized: str
+    pub timestamp_ms: u64
+    pub segment_ms: u64
+    pub speech_ms: u64
+    pub decode_ns: u64
+    pub truncated: bool
+}
+
+pub enum Event {
+    Wake(WakeEvent)
+    Transcript(TranscriptEvent)
+    SpeechStarted { timestamp_ms: u64 }
+    SpeechDiscarded { timestamp_ms: u64 }
+    SuppressedCooldown { phrase: str, transcript: str, normalized: str, timestamp_ms: u64, remaining_ms: u64 }
+    AsrError { error: asr.Error, timestamp_ms: u64 }
+}
+
+pub struct Detector {
+    priv cfg: Config
+    priv ep: endpointer.WakeEndpointer
+    priv matcher: matcher.Matcher
+    priv frames_seen: u64
+    priv segments_decoded: u64
+    priv wakes_triggered: u64
+}
+
+pub fn Detector.new(move cfg: Config) -> Detector {
+    let ep = endpointer.WakeEndpointer.new(cfg.endpointer)
+    let m = matcher.Matcher.new(cfg.matcher)
+    Detector {
+        cfg,
+        ep,
+        matcher: m,
+        frames_seen: 0u64,
+        segments_decoded: 0u64,
+        wakes_triggered: 0u64,
+    }
+}
+
+pub fn Detector.reset(mut d: Detector) {
+    d.ep.reset()
+    d.matcher.reset()
+    d.frames_seen = 0u64
+    d.segments_decoded = 0u64
+    d.wakes_triggered = 0u64
+}
+
+pub fn Detector.now_ms(d: Detector) -> u64 { d.frames_seen * endpointer.FRAME_MS }
+
+pub fn Detector.segments_decoded(d: Detector) -> u64 { d.segments_decoded }
+
+pub fn Detector.wakes_triggered(d: Detector) -> u64 { d.wakes_triggered }
+
+pub fn Detector.last_vad_prob(d: Detector) -> f32 { d.ep.last_prob() }
+
+priv fn Detector.handle_action(mut d: Detector, action: endpointer.FrameAction) -> Option<Event> needs { asr.Engine } {
+    let now = d.now_ms()
+    match action {
+        .Idle => .None
+        .InSpeech => .None
+        .SpeechStarted => if d.cfg.emit_vad_events { .Some(.SpeechStarted { timestamp_ms: now }) } else { .None }
+        .SpeechDiscarded => if d.cfg.emit_vad_events { .Some(.SpeechDiscarded { timestamp_ms: now }) } else { .None }
+        .SegmentReady { duration_ms, speech_ms, truncated, .. } => {
+            d.segments_decoded += 1u64
+            let res = try {
+                asr.Engine.transcribe(d.ep.segment_view())?
+            } catch {
+                e => {
+                    d.ep.clear_segment()
+                    return .Some(.AsrError { error: e, timestamp_ms: now })
+                }
+            }
+            d.ep.clear_segment()
+            match d.matcher.check(res.text, now) {
+                .Matched { phrase, matched_candidate, normalized, edit_distance } => {
+                    d.wakes_triggered += 1u64
+                    .Some(.Wake(WakeEvent {
+                        phrase,
+                        matched_candidate,
+                        transcript: res.text,
+                        normalized,
+                        edit_distance,
+                        timestamp_ms: now,
+                        segment_ms: duration_ms,
+                        speech_ms,
+                        decode_ns: res.decode_ns,
+                        truncated,
+                    }))
+                }
+                .SuppressedCooldown { phrase, normalized, remaining_ms } => {
+                    .Some(.SuppressedCooldown {
+                        phrase,
+                        transcript: res.text,
+                        normalized,
+                        timestamp_ms: now,
+                        remaining_ms,
+                    })
+                }
+                .NoMatch { normalized } => {
+                    if d.cfg.emit_non_matches {
+                        .Some(.Transcript(TranscriptEvent {
+                            transcript: res.text,
+                            normalized,
+                            timestamp_ms: now,
+                            segment_ms: duration_ms,
+                            speech_ms,
+                            decode_ns: res.decode_ns,
+                            truncated,
+                        }))
+                    } else {
+                        .None
+                    }
+                }
+                .RejectedHallucination { normalized } => {
+                    if d.cfg.emit_non_matches {
+                        .Some(.Transcript(TranscriptEvent {
+                            transcript: res.text,
+                            normalized,
+                            timestamp_ms: now,
+                            segment_ms: duration_ms,
+                            speech_ms,
+                            decode_ns: res.decode_ns,
+                            truncated,
+                        }))
+                    } else {
+                        .None
+                    }
+                }
+                .RejectedEmpty => .None
+            }
+        }
+    }
+}
+
+/// Feed one 512-sample (1,024-byte LE PCM16) 16 kHz mono frame.
+pub fn Detector.feed_frame_i16_bytes(mut d: Detector, frame_1024: [u8]) -> Option<Event> needs { asr.Engine } {
+    d.frames_seen += 1u64
+    let action = d.ep.step_i16_bytes(frame_1024)
+    d.handle_action(action)
+}
+
+/// Feed one 512-sample normalized float32 16 kHz mono frame.
+pub fn Detector.feed_frame_f32(mut d: Detector, frame_512: [f32; 512]) -> Option<Event> needs { asr.Engine } {
+    d.frames_seen += 1u64
+    let action = d.ep.step_f32(frame_512)
+    d.handle_action(action)
+}
+
+/// Flush any in-progress speech segment at end-of-stream.
+pub fn Detector.flush(mut d: Detector) -> Option<Event> needs { asr.Engine } {
+    let action = d.ep.flush()
+    d.handle_action(action)
+}
+
+/// Offline helper: feed an arbitrary-length little-endian PCM16 16 kHz mono buffer,
+/// zero-padding any partial trailing frame and flushing at EOF.
+pub fn Detector.feed_pcm16_bytes(mut d: Detector, pcm_le: [u8]) -> Vec<Event> needs { asr.Engine } {
+    let events: Vec<Event> = []
+    let pos: u64 = 0u64
+    while pos + endpointer.FRAME_BYTES <= pcm_le.len() {
+        if d.feed_frame_i16_bytes(pcm_le[pos..pos + endpointer.FRAME_BYTES]) is .Some(ev) {
+            events.push(ev)
+        }
+        pos += endpointer.FRAME_BYTES
+    }
+    if pos < pcm_le.len() {
+        let tail: [u8; 1024] = [0u8; 1024]
+        let rem = pcm_le.len() - pos
+        for i in 0u64..rem { tail[i] = pcm_le[pos + i] }
+        if d.feed_frame_i16_bytes(tail) is .Some(ev) {
+            events.push(ev)
+        }
+    }
+    if d.flush() is .Some(ev) {
+        events.push(ev)
+    }
+    events
+}
+
+/// Offline helper: parse a 16 kHz mono PCM16 WAV buffer and feed it through the full pipeline.
+pub fn Detector.feed_wav(mut d: Detector, wav_bytes: [u8]) -> Vec<Event> needs { asr.Engine } fails { WavError } {
+    let pcm = parse_wav_pcm16_16k_mono(wav_bytes)?
+    d.feed_pcm16_bytes(pcm.view_of())
+}

@@ -1,0 +1,11 @@
+Workspace {
+    toolchain: "0.0.28"
+    members: [
+        "pkg/silero",
+        "pkg/endpointer",
+        "pkg/matcher",
+        "pkg/asr",
+        "pkg/tinyasr",
+        "pkg/bloodywake",
+    ]
+}

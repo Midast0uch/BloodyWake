@@ -1,0 +1,58 @@
+namespace asr
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    LoadFailed
+    DecodeFailed
+    UnsupportedLanguage
+}
+
+@derive(Show)
+pub struct Error {
+    pub kind: ErrorKind
+    pub message: str
+}
+
+pub struct Result {
+    pub text: str
+    pub decode_ns: u64 = 0u64
+}
+
+/// Swappable ASR engine service. Backends (TinyASR, Whisper/phonema, fakes)
+/// implement this as a `layer`, allowing each backend to carry its own `needs`.
+pub service Engine {
+    fn transcribe(pcm16k_f32: [f32]) -> Result fails { Error }
+}
+
+/// Deterministic test layer that always returns a fixed transcript.
+pub layer FakeFixed(text: str): Engine {
+    fn transcribe(pcm16k_f32: [f32]) -> Result fails { Error } {
+        let _ = pcm16k_f32.len()
+        Result { text: text.clone(), decode_ns: 0u64 }
+    }
+}
+
+/// Deterministic test layer that always fails with the configured error.
+pub layer FakeFail(kind: ErrorKind, message: str): Engine {
+    fn transcribe(pcm16k_f32: [f32]) -> Result fails { Error } {
+        let _ = pcm16k_f32.len()
+        fail Error { kind, message: message.clone() }
+    }
+}
+
+/// Deterministic test layer that distinguishes quiet vs loud segments by RMS energy.
+pub layer FakeByEnergy(quiet_text: str, loud_text: str, rms_threshold: f32): Engine {
+    fn transcribe(pcm16k_f32: [f32]) -> Result fails { Error } {
+        if pcm16k_f32.len() == 0 {
+            return Result { text: quiet_text.clone(), decode_ns: 0u64 }
+        }
+        let sum: f64 = 0.0
+        for s in pcm16k_f32 {
+            let v = s.to_f64()
+            sum += v * v
+        }
+        let rms = std.f64.sqrt(sum / pcm16k_f32.len().to_f64()).to_f32()
+        let out = if rms >= rms_threshold { loud_text.clone() } else { quiet_text.clone() }
+        Result { text: out, decode_ns: 0u64 }
+    }
+}
