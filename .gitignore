@@ -4,8 +4,9 @@
 # Blood incremental store & caches
 .blood/
 
-# Downloaded model weights
-models/
+# Downloaded model weights (keep the empty folder)
+models/*
+!models/.gitkeep
 
 # Build artifacts
 out/

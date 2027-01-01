@@ -108,8 +108,8 @@ test "short pause in a dictated sentence stays one dictation" {
 test "tinyasr_e2e_wav_clips runs full silero -> endpointer -> tinyasr -> matcher pipeline" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let model_path = "models/en-ru-uk.tzf.gz"
-        let pos_path = "out/wake_positive.wav"
-        let neg_path = "out/wake_negative.wav"
+        let pos_path = "fixtures/wake_positive.wav"
+        let neg_path = "fixtures/wake_negative.wav"
         let have_model = std.sys.Fs.exists(model_path)?
         let have_pos = std.sys.Fs.exists(pos_path)?
         let have_neg = std.sys.Fs.exists(neg_path)?

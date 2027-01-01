@@ -6,8 +6,8 @@ pub const DEFAULT_THREADS: u64 = 4u64
 /// Default beam width (4 matches upstream; 1 is greedy and fastest).
 pub const DEFAULT_BEAM: u64 = 4u64
 /// Trailing zero-padding appended before `Model.full` so Zipformer lookahead (~320 ms)
-/// flushes the final syllable cleanly.
-pub const DEFAULT_TRAILING_SILENCE_SAMPLES: u64 = 8000u64
+/// flushes the final syllable cleanly. 5120 samples is 320 ms at 16 kHz.
+pub const DEFAULT_TRAILING_SILENCE_SAMPLES: u64 = 5120u64
 
 pub struct Word {
     pub text: str

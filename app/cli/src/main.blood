@@ -102,7 +102,19 @@ priv fn resolve_phrases(opts: Opts) -> PhraseSet needs { std.sys.Fs } fails { Cl
     let base = if !opts.config.is_empty() {
         load_config_file(opts.config)?
     } else {
-        let bytes = try { std.sys.Fs.read("bloodywake.conf")? } catch {
+        let path = try {
+            if std.sys.Fs.exists("config/bloodywake.conf")? {
+                "config/bloodywake.conf"
+            } else {
+                "bloodywake.conf"
+            }
+        } catch {
+            e => {
+                let _ = e
+                "config/bloodywake.conf"
+            }
+        }
+        let bytes = try { std.sys.Fs.read(path)? } catch {
             e => {
                 let _ = e
                 let set = merge_cli_phrases(default_phrases(), opts.phrases.view_of(), opts.aliases.view_of())
