@@ -20,8 +20,24 @@ test "wake events encode as one JSON object" {
 }
 
 test "parse_opts reads wav path and flags" {
-    let opts = parse_opts(["bloodywake", "wav", "fixtures/wake_positive.wav", "--phrase", "Hey Jarvis"])?
+    let opts = parse_opts(["bloodywake", "wav", "fixtures/wake_positive.wav", "--phrase", "Hey Jarvis", "--phrase", "Computer"])?
     assert opts.cmd == "wav"
     assert opts.wav == "fixtures/wake_positive.wav"
-    assert opts.phrase == "Hey Jarvis"
+    assert opts.phrases.len() == 2u64
+    assert opts.phrases[0] == "Hey Jarvis"
+    assert opts.phrases[1] == "Computer"
+    assert opts.sound
+}
+
+test "parse_opts accepts --no-sound" {
+    let opts = parse_opts(["bloodywake", "wav", "fixtures/wake_positive.wav", "--no-sound"])?
+    assert !opts.sound
+}
+
+test "config text loads phrases and per-phrase aliases" {
+    let set = parse_config_text("phrase Hey Bloody\nalias Hey Bloody = hey buddy\n")?
+    assert set.phrases.len() == 1u64
+    assert set.phrases[0] == "Hey Bloody"
+    assert set.bound_aliases.len() == 1u64
+    assert set.bound_aliases[0].alias == "hey buddy"
 }

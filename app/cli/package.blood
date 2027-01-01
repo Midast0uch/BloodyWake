@@ -1,7 +1,7 @@
 Package {
     name: "cli"
     entry: "cli.main"
-    caps: [.Fs, .Stdio, .Env, .Clock, .Scheduler]
+    caps: [.Fs, .Stdio, .Env, .Clock, .Scheduler, .Process]
     deps: [
         Dep { name: "bloodywake", caps: [] }
         Dep { name: "tinyasr", caps: [.Scheduler] }

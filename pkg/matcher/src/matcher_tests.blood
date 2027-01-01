@@ -61,6 +61,83 @@ test "exact, alias, substring, and bounded fuzzy matches work" {
     }
 }
 
+test "hey javis matches hey jarvis and unrelated speech does not" {
+    let m = Matcher.new(Config {
+        phrases: ["Hey Jarvis", "Hey Bloody", "Computer"],
+        bound_aliases: [
+            BoundAlias { phrase: "Hey Jarvis", alias: "hey javis" },
+            BoundAlias { phrase: "Hey Bloody", alias: "hey buddy" },
+        ],
+        max_edit_distance: 1u64,
+        cooldown_ms: 0u64,
+    })
+
+    match m.check("Hey Javis", 1000u64) {
+        .Matched { phrase, normalized, .. } => {
+            assert phrase == "Hey Jarvis"
+            assert normalized == "hey javis"
+        }
+        _ => assert false
+    }
+
+    match m.check("Hey Bloody", 2000u64) {
+        .Matched { phrase, .. } => assert phrase == "Hey Bloody"
+        _ => assert false
+    }
+
+    match m.check("Computer", 3000u64) {
+        .Matched { phrase, .. } => assert phrase == "Computer"
+        _ => assert false
+    }
+
+    match m.check("Turn off the lights", 4000u64) {
+        .NoMatch { .. } => {}
+        _ => assert false
+    }
+
+    match m.check("Please open the computer", 5000u64) {
+        .NoMatch { .. } => {}
+        _ => assert false
+    }
+}
+
+test "hey iris and hey ace aliases match without waking on unrelated speech" {
+    let iris = Matcher.new(Config {
+        phrases: ["Hey Iris"],
+        aliases: default_aliases_for("Hey Iris"),
+        cooldown_ms: 0u64,
+    })
+    match iris.check("Hey Irish", 1000u64) {
+        .Matched { phrase, .. } => assert phrase == "Hey Iris"
+        _ => assert false
+    }
+    match iris.check("Hey Nairus!", 1500u64) {
+        .Matched { phrase, normalized, .. } => {
+            assert phrase == "Hey Iris"
+            assert normalized == "hey nairus"
+        }
+        _ => assert false
+    }
+    match iris.check("Turn off the lights", 2000u64) {
+        .NoMatch { .. } => {}
+        _ => assert false
+    }
+
+    let ace = Matcher.new(Config {
+        phrases: ["Hey Ace"],
+        aliases: default_aliases_for("Hey Ace"),
+        cooldown_ms: 0u64,
+    })
+    match ace.check("Hey ase", 3000u64) {
+        .Matched { phrase, .. } => assert phrase == "Hey Ace"
+        _ => assert false
+    }
+    match ace.check("Turn off the lights", 4000u64) {
+        .NoMatch { .. } => {}
+        _ => assert false
+    }
+}
+
 test "silence and hallucination guards reject noise transcripts" {
     let m = Matcher.new(Config { phrases: ["Hey Jarvis"] })
     assert m.check("   ...  ", 100u64) == .RejectedEmpty

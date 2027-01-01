@@ -64,10 +64,12 @@ pub fn emit_ready() needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 
 pub fn detector_config(phrase: str) -> bloodywake.Config {
+    let aliases: Vec<str> = []
+    for a in matcher.default_aliases_for(phrase) { aliases.push(a.clone()) }
     bloodywake.Config {
         matcher: matcher.Config {
             phrases: [phrase.clone()],
-            aliases: ["a jarvis", "hey jarvas"],
+            aliases,
             max_edit_distance: 1u64,
         },
         emit_non_matches: true,

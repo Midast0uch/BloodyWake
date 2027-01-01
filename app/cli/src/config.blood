@@ -1,0 +1,111 @@
+namespace cli
+
+pub struct PhraseSet {
+    pub phrases: Vec<str>
+    pub aliases: Vec<str>
+    pub bound_aliases: Vec<matcher.BoundAlias>
+}
+
+priv fn push_unique(mut xs: Vec<str>, move value: str) {
+    for x in xs {
+        if x == value { return }
+    }
+    xs.push(value)
+}
+
+priv fn find_eq(s: str) -> Option<u64> {
+    let i: u64 = 0u64
+    for b in std.bytes.of_str(s) {
+        if b == 61u8 { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn default_phrases() -> PhraseSet {
+    let phrases: Vec<str> = ["Hey Jarvis"]
+    let aliases: Vec<str> = []
+    for a in matcher.default_aliases_for("Hey Jarvis") { aliases.push(a.clone()) }
+    PhraseSet { phrases, aliases, bound_aliases: [] }
+}
+
+pub fn matcher_config(move set: PhraseSet) -> matcher.Config {
+    matcher.Config {
+        phrases: set.phrases,
+        aliases: set.aliases,
+        bound_aliases: set.bound_aliases,
+        max_edit_distance: 1u64,
+    }
+}
+
+pub fn detector_config_from(move set: PhraseSet) -> bloodywake.Config {
+    bloodywake.Config {
+        matcher: matcher_config(set),
+        emit_non_matches: true,
+    }
+}
+
+priv fn parse_alias_line(line: str) -> matcher.BoundAlias fails { CliError } {
+    let body = line.trim()
+    let eq = find_eq(body) ?? fail err("alias line needs '='")
+    let left = body[..eq].trim()
+    let right = body[eq + 1u64..].trim()
+    if left.is_empty() || right.is_empty() { fail err("alias line needs phrase and spelling") }
+    matcher.BoundAlias { phrase: left, alias: right }
+}
+
+pub fn parse_config_text(text: str) -> PhraseSet fails { CliError } {
+    let phrases: Vec<str> = []
+    let bound_aliases: Vec<matcher.BoundAlias> = []
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("phrase ") {
+            let p = line[7u64..].trim()
+            if p.is_empty() { fail err("empty phrase in config") }
+            push_unique(mut phrases, p.clone())
+        } else if line.starts_with("alias ") {
+            bound_aliases.push(parse_alias_line(line[6u64..])?)
+        } else {
+            fail err("unknown config line: $line")
+        }
+    }
+    if phrases.len() == 0 { fail err("config has no phrases") }
+    PhraseSet { phrases, aliases: [], bound_aliases }
+}
+
+pub fn load_config_file(path: str) -> PhraseSet needs { std.sys.Fs } fails { CliError } {
+    let bytes = std.sys.Fs.read(path) catch { e => fail err("config read failed: $e") }
+    let text = std.bytes.to_str(bytes.view_of()) catch { e => fail err("config is not utf-8: $e") }
+    parse_config_text(text)?
+}
+
+pub fn merge_cli_phrases(move base: PhraseSet, phrases: [str], aliases: [matcher.BoundAlias]) -> PhraseSet {
+    if phrases.len() == 0 && aliases.len() == 0 { return base }
+    let next_phrases: Vec<str> = []
+    if phrases.len() == 0 {
+        for p in base.phrases { next_phrases.push(p.clone()) }
+    } else {
+        for p in phrases { push_unique(mut next_phrases, p.clone()) }
+    }
+    let bound: Vec<matcher.BoundAlias> = []
+    if phrases.len() == 0 {
+        for a in base.bound_aliases {
+            bound.push(matcher.BoundAlias { phrase: a.phrase.clone(), alias: a.alias.clone() })
+        }
+        for a in aliases {
+            bound.push(matcher.BoundAlias { phrase: a.phrase.clone(), alias: a.alias.clone() })
+        }
+        PhraseSet { phrases: next_phrases, aliases: base.aliases, bound_aliases: bound }
+    } else {
+        for p in next_phrases {
+            for a in matcher.default_aliases_for(p) {
+                bound.push(matcher.BoundAlias { phrase: p.clone(), alias: a.clone() })
+            }
+        }
+        for a in aliases {
+            bound.push(matcher.BoundAlias { phrase: a.phrase.clone(), alias: a.alias.clone() })
+        }
+        PhraseSet { phrases: next_phrases, aliases: [], bound_aliases: bound }
+    }
+}

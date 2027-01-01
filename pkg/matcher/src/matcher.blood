@@ -19,23 +19,51 @@ pub fn default_blocked() -> Vec<str> {
     ]
 }
 
+/// Alias bound to one canonical wake phrase.
+pub struct BoundAlias {
+    pub phrase: str
+    pub alias: str
+}
+
 pub struct Config {
     /// Primary canonical wake phrases (e.g. `["hey jarvis"]`).
     pub phrases: Vec<str>
-    /// Alternate spellings / homophones that trigger the first phrase (or matching phrase).
+    /// Alternate spellings / homophones that trigger the first phrase.
     pub aliases: Vec<str> = []
+    /// Per-phrase aliases. `phrase` is matched to a configured canonical phrase after normalization.
+    pub bound_aliases: Vec<BoundAlias> = []
     /// Maximum Levenshtein edit distance allowed when phrase length >= `min_fuzzy_chars`.
     pub max_edit_distance: u64 = 1u64
     /// Minimum normalized character count for fuzzy edit-distance matching.
     pub min_fuzzy_chars: u64 = 6u64
     /// Allow matching contiguous word spans inside a longer utterance (e.g. "uh hey jarvis").
     pub allow_substring: bool = true
+    /// Extra words allowed around a multi-word wake phrase inside a longer utterance.
+    pub max_extra_words: u64 = 2u64
+    /// Extra words allowed around a single-word wake phrase. Keep this tight to avoid
+    /// waking on unrelated speech such as "please open the computer".
+    pub max_extra_words_single: u64 = 0u64
     /// Minimum milliseconds between consecutive wake triggers.
     pub cooldown_ms: u64 = 1500u64
     /// Minimum normalized character count required to evaluate a transcript.
     pub min_transcript_chars: u64 = 2u64
     /// Known ASR silence/noise hallucination strings rejected before matching.
     pub blocked_transcripts: Vec<str> = default_blocked()
+}
+
+/// Built-in aliases for well-known phrases. Custom phrases get none unless the caller adds them.
+pub fn default_aliases_for(phrase: str) -> Vec<str> {
+    let norm = normalize(phrase)
+    if norm == "hey jarvis" {
+        return ["a jarvis", "hey jarvas", "hey javis", "hey jarvus"]
+    }
+    if norm == "hey iris" {
+        return ["a iris", "hey irish", "hey iriss", "hey iras", "hey irys", "hey aires", "hey nairus", "hey naris", "hey narus"]
+    }
+    if norm == "hey ace" {
+        return ["a ace", "hey ase", "hey ayce", "hey as", "hey eis"]
+    }
+    []
 }
 
 @derive(Eq, Show)
@@ -158,6 +186,24 @@ pub fn Matcher.new(cfg: Config) -> Matcher {
             })
         }
     }
+    for ba in cfg.bound_aliases {
+        let alias_norm = normalize(ba.alias)
+        if alias_norm.is_empty() { continue }
+        let phrase_norm = normalize(ba.phrase)
+        let canonical = ba.phrase.clone()
+        for p in cfg.phrases {
+            if normalize(p) == phrase_norm {
+                canonical = p.clone()
+                break
+            }
+        }
+        candidates.push(Candidate {
+            canonical,
+            norm: alias_norm.clone(),
+            words: count_words(alias_norm),
+            chars: count_chars(alias_norm),
+        })
+    }
 
     let blocked: Vec<str> = []
     for b in cfg.blocked_transcripts {
@@ -172,7 +218,13 @@ pub fn Matcher.reset(mut m: Matcher) {
     m.last_trigger_ms = .None
 }
 
-priv fn best_distance_for_candidate(norm_text: str, words: [str], cand: Candidate, allow_substring: bool, max_dist: u64) -> Option<u64> {
+priv fn extra_words_ok(utt_words: u64, span_words: u64, cand_words: u64, max_extra: u64, max_extra_single: u64) -> bool {
+    if utt_words <= span_words { return true }
+    let extra = utt_words - span_words
+    if cand_words <= 1u64 { extra <= max_extra_single } else { extra <= max_extra }
+}
+
+priv fn best_distance_for_candidate(norm_text: str, words: [str], cand: Candidate, allow_substring: bool, max_dist: u64, max_extra: u64, max_extra_single: u64) -> Option<u64> {
     if norm_text == cand.norm { return .Some(0u64) }
     let best: Option<u64> = .None
     let whole_d = edit_distance(norm_text, cand.norm)
@@ -188,6 +240,7 @@ priv fn best_distance_for_candidate(norm_text: str, words: [str], cand: Candidat
     for win in min_w..=max_w {
         if win > words.len() { continue }
         for start in 0u64..=(words.len() - win) {
+            if !extra_words_ok(words.len(), win, cand.words, max_extra, max_extra_single) { continue }
             let span = ""
             for k in 0u64..win {
                 if k > 0 { span.push(" ") }
@@ -227,7 +280,7 @@ pub fn Matcher.check(mut m: Matcher, transcript: str, now_ms: u64) -> MatchOutco
     for i in 0u64..m.candidates.len() {
         let cand = m.candidates[i]
         let limit = if cand.chars >= m.cfg.min_fuzzy_chars { m.cfg.max_edit_distance } else { 0u64 }
-        if best_distance_for_candidate(norm, words.view_of(), cand, m.cfg.allow_substring, limit) is .Some(d) {
+        if best_distance_for_candidate(norm, words.view_of(), cand, m.cfg.allow_substring, limit, m.cfg.max_extra_words, m.cfg.max_extra_words_single) is .Some(d) {
             if d < best_dist {
                 best_dist = d
                 best_idx = .Some(i)
