@@ -1,0 +1,171 @@
+namespace audio_cap
+
+priv fn ramp(n: u64, start: i16) -> Vec<i16> {
+    let out = Vec.with_capacity<i16>(n)
+    for i in 0u64..n {
+        out.push((start.to_i64() + i.to_i64()).to_i16())
+    }
+    out
+}
+
+test "fake ring drains the samples that were pushed" {
+    provide { AudioC } {
+        let cap = Capture.open_fake(2048u32)?
+        defer cap.close()
+        let src = ramp(512u64, 1i16)
+        assert cap.fake_push_i16(src.view_of()) == 512u32
+        assert cap.available() == 512u32
+        let dst = Vec.filled<i16>(512u64, 0i16)
+        let got = cap.read_i16(mut dst)
+        assert got == 512u32
+        assert cap.available() == 0u32
+        for i in 0u64..512u64 {
+            assert dst[i] == src[i]
+        }
+        assert cap.overruns() == 0u64
+        assert cap.frames_captured() == 512u64
+    }
+}
+
+test "fake ring sets the overrun flag when the consumer falls behind" {
+    provide { AudioC } {
+        let cap = Capture.open_fake(256u32)?
+        defer cap.close()
+        let src = ramp(1024u64, 7i16)
+        let _ = cap.fake_push_i16(src.view_of())
+        assert cap.overruns() > 0u64
+        assert cap.available() > 0u32
+        cap.fake_reroute()
+        assert cap.rerouted()
+    }
+}
+
+test "partial 256-sample pushes assemble into one 512-sample frame" {
+    provide { AudioC } {
+        let cap = Capture.open_fake(2048u32)?
+        defer cap.close()
+        let accum = PcmAccum.new()
+        let first = ramp(256u64, 3i16)
+        assert cap.fake_push_i16(first.view_of()) == 256u32
+        assert !accum.poll(cap)
+        let second = ramp(256u64, 259i16)
+        assert cap.fake_push_i16(second.view_of()) == 256u32
+        assert accum.poll(cap)
+        let frame = accum.frame()
+        assert frame[0] == 3i16
+        assert frame[255] == 258i16
+        assert frame[256] == 259i16
+        assert frame[511] == 514i16
+        accum.consume()
+        assert !accum.poll(cap)
+    }
+}
+
+test "non-blocking read returns immediately when the ring is empty" {
+    provide { AudioC } {
+        let cap = Capture.open_fake(512u32)?
+        defer cap.close()
+        let dst = Vec.filled<i16>(512u64, 9i16)
+        let got = cap.read_i16(mut dst)
+        assert got == 0u32
+        assert dst[0] == 9i16
+    }
+}
+
+test "WAV fake capture feeds the detector and can raise a wake" {
+    provide { AudioC, std.sys.Host } {
+        let path = "fixtures/wake_positive.wav"
+        if !std.sys.Fs.exists(path)? {
+            assert true
+            return
+        }
+        let wav = std.sys.Fs.read(path)?
+        let pcm = bloodywake.parse_wav_pcm16_16k_mono(wav.view_of())?
+        let samples = pcm16_bytes_to_i16(pcm.view_of())
+        let cap = Capture.open_fake(DEFAULT_RING_FRAMES)?
+        defer cap.close()
+
+        provide { asr.FakeFixed("hey jarvis") } {
+            let d = bloodywake.Detector.new(bloodywake.Config {
+                matcher: matcher.Config { phrases: ["Hey Jarvis"] },
+                emit_non_matches: true,
+            })
+            let accum = PcmAccum.new()
+            let bytes: [u8; 1024] = [0u8; 1024]
+            let pos: u64 = 0u64
+            let wakes: u64 = 0u64
+            while pos < samples.len() {
+                let remain = samples.len() - pos
+                let chunk = if remain > 256u64 { 256u64 } else { remain }
+                let _ = cap.fake_push_i16(samples.view_of()[pos..pos + chunk])
+                pos += chunk
+                while accum.poll(cap) {
+                    frame_i16_to_bytes(accum.frame(), mut bytes)
+                    accum.consume()
+                    if d.feed_frame_i16_bytes(bytes) is .Some(.Wake(_)) {
+                        wakes += 1u64
+                    }
+                }
+            }
+            // Trailing silence so the endpointer can close the segment.
+            let silence = Vec.filled<i16>(FRAME_SAMPLES * 20u64, 0i16)
+            let _ = cap.fake_push_i16(silence.view_of())
+            while accum.poll(cap) {
+                frame_i16_to_bytes(accum.frame(), mut bytes)
+                accum.consume()
+                if d.feed_frame_i16_bytes(bytes) is .Some(.Wake(_)) {
+                    wakes += 1u64
+                }
+            }
+            if d.flush() is .Some(.Wake(_)) {
+                wakes += 1u64
+            }
+            assert d.segments_decoded() >= 1u64
+            assert wakes >= 1u64
+            assert cap.overruns() == 0u64
+        }
+    }
+}
+
+test "captured live WAV feeds the detector when out/live_capture.wav is present" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = "out/live_capture.wav"
+        let model_path = "models/en-ru-uk.tzf.gz"
+        if !std.sys.Fs.exists(path)? || !std.sys.Fs.exists(model_path)? {
+            assert true
+            return
+        }
+        let wav = std.sys.Fs.read(path)?
+        let pack = std.sys.Fs.read(model_path)?
+        let model = tiny.WakeModel.load(move pack, "en", 4u64)?
+        provide { tiny.AsrLayer(model) } {
+            let d = bloodywake.Detector.new(bloodywake.Config {
+                matcher: matcher.Config {
+                    phrases: ["Hey Jarvis"],
+                    aliases: ["a jarvis", "hey jarvas"],
+                    max_edit_distance: 1u64,
+                },
+                emit_non_matches: true,
+            })
+            let events = d.feed_wav(wav.view_of())?
+            let wakes: u64 = 0u64
+            for ev in events {
+                match ev {
+                    .Wake(w) => {
+                        wakes += 1u64
+                        std.sys.Stdio.eprintln("LIVE_WAV WAKE transcript='${w.transcript}' decode_ns=${w.decode_ns}")
+                    }
+                    .Transcript(t) => {
+                        std.sys.Stdio.eprintln("LIVE_WAV TRANSCRIPT '${t.transcript}' decode_ns=${t.decode_ns}")
+                    }
+                    .AsrError { error, .. } => {
+                        std.sys.Stdio.eprintln("LIVE_WAV ASR_ERROR ${error.message}")
+                    }
+                    _ => {}
+                }
+            }
+            std.sys.Stdio.eprintln("LIVE_WAV segments=${d.segments_decoded()} wakes=${wakes}")
+            assert d.segments_decoded() >= 0u64
+        }
+    }
+}

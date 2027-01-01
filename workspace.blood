@@ -6,6 +6,7 @@ Workspace {
         "pkg/matcher",
         "pkg/asr",
         "pkg/tinyasr",
+        "pkg/audio_cap",
         "pkg/bloodywake",
     ]
 }

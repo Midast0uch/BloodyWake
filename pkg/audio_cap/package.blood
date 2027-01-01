@@ -1,0 +1,37 @@
+Package {
+    name: "audio_cap"
+    caps: [.Clock]
+    test_caps: [.Fs, .Scheduler, .Stdio]
+    test_deps: [
+        Dep { name: "bloodywake", caps: [] }
+        Dep { name: "asr", caps: [] }
+        Dep { name: "matcher", caps: [] }
+        Dep { name: "tinyasr", caps: [.Scheduler] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "bw_audio_open",
+            "bw_audio_open_fake",
+            "bw_audio_last_error",
+            "bw_audio_read_i16",
+            "bw_audio_available",
+            "bw_audio_overruns",
+            "bw_audio_rerouted",
+            "bw_audio_frames_captured",
+            "bw_audio_fake_push_i16",
+            "bw_audio_fake_reroute",
+            "bw_audio_close",
+        ]
+        common: Link {
+            c_sources: ["c/audio_shim.c"]
+            include_dirs: ["c"]
+            c_flags: ["-O2", "-std=c11", "-DMA_NO_RUNTIME_LINKING"]
+        }
+        macos: Link {
+            frameworks: ["CoreFoundation", "CoreAudio", "AudioToolbox"]
+        }
+        windows: Link {
+            libs: ["ole32"]
+        }
+    }
+}
