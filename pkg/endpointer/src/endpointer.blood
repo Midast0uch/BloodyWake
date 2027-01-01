@@ -97,6 +97,12 @@ pub fn WakeEndpointer.reset(mut ep: WakeEndpointer) {
 
 pub fn WakeEndpointer.last_prob(ep: WakeEndpointer) -> f32 { ep.last_prob }
 
+/// Change the silence hangover used to close a segment. Buffer size stays as allocated at construction.
+pub fn WakeEndpointer.set_min_silence_ms(mut ep: WakeEndpointer, ms: u64) {
+    ep.cfg.min_silence_ms = ms
+    ep.min_silence_frames = std.num.max(ms_to_frames(ms), 1u64)
+}
+
 pub fn WakeEndpointer.is_in_speech(ep: WakeEndpointer) -> bool { ep.in_speech }
 
 pub fn WakeEndpointer.segment_len(ep: WakeEndpointer) -> u64 { ep.segment_len }

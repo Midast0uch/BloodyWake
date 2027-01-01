@@ -38,6 +38,12 @@ test "parse_opts accepts --no-dictate" {
     let opts = parse_opts(["bloodywake", "wav", "fixtures/wake_positive.wav", "--no-dictate"])?
     assert opts.dictate == false
     assert opts.dictate_wav == "fixtures/dictate_hey_jarvis_lights.wav"
+    assert opts.dictate_pause_ms == 1800u64
+}
+
+test "parse_opts accepts --dictate-pause-ms" {
+    let opts = parse_opts(["bloodywake", "wav", "fixtures/wake_positive.wav", "--dictate-pause-ms", "1500"])?
+    assert opts.dictate_pause_ms == 1500u64
 }
 
 test "dictation events encode as one JSON object" {

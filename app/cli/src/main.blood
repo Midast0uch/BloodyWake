@@ -26,10 +26,11 @@ priv struct Opts {
     sound: bool
     dictate: bool
     dictate_wav: str
+    dictate_pause_ms: u64
 }
 
 priv fn usage() -> str {
-    "usage: bloodywake wav <file.wav> [--model PATH] [--phrase TEXT] [--alias PHRASE=SPELLING] [--config PATH] [--no-sound] [--no-dictate]\n       bloodywake mic [--seconds N] [--model PATH] [--phrase TEXT] [--alias PHRASE=SPELLING] [--config PATH] [--no-sound] [--no-dictate]\n       bloodywake bench-wav [--model PATH] [--pos PATH] [--neg PATH] [--bin PATH] [--phrase TEXT] [--config PATH] [--dictate-wav PATH]"
+    "usage: bloodywake wav <file.wav> [--model PATH] [--phrase TEXT] [--alias PHRASE=SPELLING] [--config PATH] [--no-sound] [--no-dictate] [--dictate-pause-ms N]\n       bloodywake mic [--seconds N] [--model PATH] [--phrase TEXT] [--alias PHRASE=SPELLING] [--config PATH] [--no-sound] [--no-dictate] [--dictate-pause-ms N]\n       bloodywake bench-wav [--model PATH] [--pos PATH] [--neg PATH] [--bin PATH] [--phrase TEXT] [--config PATH] [--dictate-wav PATH] [--dictate-pause-ms N]"
 }
 
 priv fn is_cmd(s: str) -> bool { s == "wav" || s == "mic" || s == "bench-wav" }
@@ -57,6 +58,7 @@ priv fn parse_opts(args: [str]) -> Opts fails { CliError } {
     let sound = true
     let dictate = true
     let dictate_wav = "fixtures/dictate_hey_jarvis_lights.wav"
+    let dictate_pause_ms: u64 = 1800u64
     while i < args.len() {
         let flag = args[i]
         if flag == "--no-sound" {
@@ -82,12 +84,14 @@ priv fn parse_opts(args: [str]) -> Opts fails { CliError } {
             seconds = std.text.parse_u64(val) ?? fail err("invalid --seconds")
         } else if flag == "--dictate-wav" {
             dictate_wav = val.clone()
+        } else if flag == "--dictate-pause-ms" {
+            dictate_pause_ms = std.text.parse_u64(val) ?? fail err("invalid --dictate-pause-ms")
         } else {
             fail err("unknown flag $flag")
         }
         i += 2u64
     }
-    Opts { cmd, wav, model, phrases, aliases, config, pos, neg, bin, seconds, sound, dictate, dictate_wav }
+    Opts { cmd, wav, model, phrases, aliases, config, pos, neg, bin, seconds, sound, dictate, dictate_wav, dictate_pause_ms }
 }
 
 priv fn resolve_phrases(opts: Opts) -> PhraseSet needs { std.sys.Fs } fails { CliError } {
@@ -146,9 +150,9 @@ priv fn note_event(ev: bloodywake.Event, sound: bool, mut wakes: u64) needs { st
     emit_event(ev) catch { e => fail err("stdout failed: $e") }
 }
 
-priv fn run_wav(model: tiny.WakeModel, path: str, move set: PhraseSet, sound: bool, dictate: bool) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { CliError } {
+priv fn run_wav(model: tiny.WakeModel, path: str, move set: PhraseSet, sound: bool, dictate: bool, dictate_pause_ms: u64) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { CliError } {
     let wav = std.sys.Fs.read(path) catch { e => fail err("wav read failed: $e") }
-    let d = bloodywake.Detector.new(detector_config_dictate(set, dictate))
+    let d = bloodywake.Detector.new(detector_config_pause(set, dictate, dictate_pause_ms))
     let wakes: u64 = 0u64
     provide { tiny.AsrLayer(model) } {
         let events = d.feed_wav(wav.view_of()) catch { e => fail err(e.message) }
@@ -165,10 +169,10 @@ priv fn sample_abs(s: i16) -> u64 {
     else { (-s).to_u64() }
 }
 
-priv fn run_mic(model: tiny.WakeModel, move set: PhraseSet, seconds: u64, sound: bool, dictate: bool) -> u64 needs { std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks, audio_cap.AudioC } fails { CliError } {
+priv fn run_mic(model: tiny.WakeModel, move set: PhraseSet, seconds: u64, sound: bool, dictate: bool, dictate_pause_ms: u64) -> u64 needs { std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks, audio_cap.AudioC } fails { CliError } {
     let cap = audio_cap.Capture.open_default() catch { e => fail err(e.message) }
     defer cap.close()
-    let d = bloodywake.Detector.new(detector_config_dictate(set, dictate))
+    let d = bloodywake.Detector.new(detector_config_pause(set, dictate, dictate_pause_ms))
     let accum = audio_cap.PcmAccum.new()
     let bytes: [u8; 1024] = [0u8; 1024]
     let wakes: u64 = 0u64
@@ -281,7 +285,7 @@ priv fn run_bench(model: tiny.WakeModel, opts: Opts, load_ms: u64) needs { std.s
         }
 
         let dict_wav = std.sys.Fs.read(opts.dictate_wav) catch { e => fail err("dictate wav read failed: $e") }
-        let dict = bloodywake.Detector.new(detector_config_dictate(clone_phrases(phrases), true))
+        let dict = bloodywake.Detector.new(detector_config_pause(clone_phrases(phrases), true, opts.dictate_pause_ms))
         let dict_events = dict.feed_wav(dict_wav.view_of()) catch { e => fail err(e.message) }
         let dict_wake = false
         let dict_decode_ms: u64 = 0u64
@@ -355,10 +359,10 @@ pub fn main() -> u8 {
         let result = try {
             if opts.cmd == "wav" {
                 let set = resolve_phrases(opts)?
-                let _ = run_wav(model, opts.wav, set, opts.sound, opts.dictate)?
+                let _ = run_wav(model, opts.wav, set, opts.sound, opts.dictate, opts.dictate_pause_ms)?
             } else if opts.cmd == "mic" {
                 let set = resolve_phrases(opts)?
-                let _ = run_mic(model, set, opts.seconds, opts.sound, opts.dictate)?
+                let _ = run_mic(model, set, opts.seconds, opts.sound, opts.dictate, opts.dictate_pause_ms)?
             } else {
                 run_bench(model, opts, load_ms)?
             }

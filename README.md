@@ -24,10 +24,12 @@ strip out/bloodywake
 
 Other phrases work the same way, for example `--phrase "Hey Ace"` or `--phrase "Hey Jarvis"`. A short wake chime plays on wake. When dictation stops, a different two-note beep plays. `--no-sound` mutes both.
 
-After a wake, BloodyWake keeps listening with the same TinyASR model and prints a `dictation` JSON event when the following speech pauses. The wake phrase is left out of that transcript. `--no-dictate` turns this off.
+After a wake, BloodyWake keeps listening with the same TinyASR model and collects speech across short pauses. It prints one `dictation` JSON event only after a longer silence, default 1800 ms. `--dictate-pause-ms` changes that pause. The wake phrase is left out of that transcript. `--no-dictate` turns this off. The two-note end beep plays only when dictation actually stops.
 
 ```bash
 ./out/bloodywake wav fixtures/dictate_hey_jarvis_lights.wav --phrase "Hey Jarvis" --no-sound
+./out/bloodywake wav fixtures/dictate_short_pause.wav --phrase "Hey Jarvis" --no-sound
+./out/bloodywake mic --seconds 60 --phrase "Hey Jarvis" --dictate-pause-ms 1800
 ./out/bloodywake mic --seconds 60 --phrase "Hey Jarvis" --no-dictate
 ```
 

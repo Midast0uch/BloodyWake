@@ -11,6 +11,8 @@ pub struct Config {
     pub emit_vad_events: bool = false
     /// When true, after a wake keep the following speech and emit `.Dictation(...)`.
     pub dictate: bool = true
+    /// Silence that ends dictation. Short pauses below this stay in the same dictation.
+    pub dictate_pause_ms: u64 = 1800u64
 }
 
 pub struct WakeEvent {
@@ -65,14 +67,29 @@ pub struct Detector {
     priv wakes_triggered: u64
     priv dictating: bool
     priv pending: Option<Event>
+    priv dict_transcript: str
+    priv dict_normalized: str
+    priv dict_decode_ns: u64
+    priv dict_segment_ms: u64
+    priv dict_speech_ms: u64
+    priv dict_truncated: bool
 }
 
 pub fn Detector.new(move cfg: Config) -> Detector {
+    let wake_silence_ms = cfg.endpointer.min_silence_ms
     let ep_cfg = cfg.endpointer
-    if cfg.dictate && ep_cfg.max_speech_ms < 8000u64 {
-        ep_cfg.max_speech_ms = 8000u64
+    if cfg.dictate {
+        if ep_cfg.max_speech_ms < 20000u64 {
+            ep_cfg.max_speech_ms = 20000u64
+        }
+        if ep_cfg.min_silence_ms < cfg.dictate_pause_ms {
+            ep_cfg.min_silence_ms = cfg.dictate_pause_ms
+        }
     }
     let ep = endpointer.WakeEndpointer.new(ep_cfg)
+    if cfg.dictate {
+        ep.set_min_silence_ms(wake_silence_ms)
+    }
     let m = matcher.Matcher.new(cfg.matcher)
     Detector {
         cfg,
@@ -83,17 +100,34 @@ pub fn Detector.new(move cfg: Config) -> Detector {
         wakes_triggered: 0u64,
         dictating: false,
         pending: .None,
+        dict_transcript: "",
+        dict_normalized: "",
+        dict_decode_ns: 0u64,
+        dict_segment_ms: 0u64,
+        dict_speech_ms: 0u64,
+        dict_truncated: false,
     }
+}
+
+priv fn Detector.clear_dictation(mut d: Detector) {
+    d.dict_transcript = ""
+    d.dict_normalized = ""
+    d.dict_decode_ns = 0u64
+    d.dict_segment_ms = 0u64
+    d.dict_speech_ms = 0u64
+    d.dict_truncated = false
 }
 
 pub fn Detector.reset(mut d: Detector) {
     d.ep.reset()
+    d.ep.set_min_silence_ms(d.cfg.endpointer.min_silence_ms)
     d.matcher.reset()
     d.frames_seen = 0u64
     d.segments_decoded = 0u64
     d.wakes_triggered = 0u64
     d.dictating = false
     d.pending = .None
+    d.clear_dictation()
 }
 
 /// Pop a queued follow-up event, such as dictation remainder from the wake utterance.
@@ -176,16 +210,47 @@ priv fn leading_wake(cfg: matcher.Config, normalized: str) -> Option<(str, str, 
     .Some((best_phrase, best_matched, best_rest))
 }
 
-priv fn Detector.queue_dictation(mut d: Detector, move transcript: str, move normalized: str, timestamp_ms: u64, segment_ms: u64, speech_ms: u64, decode_ns: u64, truncated: bool) {
-    d.pending = .Some(.Dictation(DictationEvent {
-        transcript,
-        normalized,
+priv fn Detector.begin_dictation(mut d: Detector) {
+    d.dictating = true
+    d.ep.set_min_silence_ms(d.cfg.dictate_pause_ms)
+}
+
+priv fn Detector.append_dictation(mut d: Detector, transcript: str, normalized: str, segment_ms: u64, speech_ms: u64, decode_ns: u64, truncated: bool) {
+    if normalized.is_empty() { return }
+    if d.dict_normalized.is_empty() {
+        d.dict_transcript = transcript.clone()
+        d.dict_normalized = normalized.clone()
+    } else {
+        d.dict_transcript.push(" ")
+        d.dict_transcript.push(transcript)
+        d.dict_normalized.push(" ")
+        d.dict_normalized.push(normalized)
+    }
+    d.dict_decode_ns += decode_ns
+    d.dict_segment_ms += segment_ms
+    d.dict_speech_ms += speech_ms
+    if truncated { d.dict_truncated = true }
+}
+
+priv fn Detector.finish_dictation(mut d: Detector, timestamp_ms: u64) -> Option<Event> {
+    if !d.dictating { return .None }
+    d.dictating = false
+    d.ep.set_min_silence_ms(d.cfg.endpointer.min_silence_ms)
+    if d.dict_normalized.is_empty() {
+        d.clear_dictation()
+        return .None
+    }
+    let ev = Event.Dictation(DictationEvent {
+        transcript: d.dict_transcript.clone(),
+        normalized: d.dict_normalized.clone(),
         timestamp_ms,
-        segment_ms,
-        speech_ms,
-        decode_ns,
-        truncated,
-    }))
+        segment_ms: d.dict_segment_ms,
+        speech_ms: d.dict_speech_ms,
+        decode_ns: d.dict_decode_ns,
+        truncated: d.dict_truncated,
+    })
+    d.clear_dictation()
+    .Some(ev)
 }
 
 priv fn Detector.emit_wake(mut d: Detector, move phrase: str, move matched_candidate: str, move transcript: str, move normalized: str, edit_distance: u64, timestamp_ms: u64, segment_ms: u64, speech_ms: u64, decode_ns: u64, truncated: bool) -> Event {
@@ -193,10 +258,9 @@ priv fn Detector.emit_wake(mut d: Detector, move phrase: str, move matched_candi
     if d.cfg.dictate {
         let rest = remainder_after(normalized, matched_candidate)
         let rest = if rest.is_empty() { remainder_after(normalized, matcher.normalize(phrase)) } else { rest }
-        if rest.is_empty() {
-            d.dictating = true
-        } else {
-            d.queue_dictation(move rest.clone(), move rest, timestamp_ms, segment_ms, speech_ms, decode_ns, truncated)
+        d.begin_dictation()
+        if !rest.is_empty() {
+            d.append_dictation(rest.clone(), rest, segment_ms, speech_ms, decode_ns, truncated)
         }
     }
     .Wake(WakeEvent {
@@ -240,18 +304,12 @@ priv fn Detector.handle_action(mut d: Detector, action: endpointer.FrameAction) 
             }
             d.ep.clear_segment()
             if d.dictating {
-                d.dictating = false
                 let norm = matcher.normalize(res.text)
-                if norm.is_empty() { return .None }
-                return .Some(.Dictation(DictationEvent {
-                    transcript: res.text,
-                    normalized: norm,
-                    timestamp_ms: now,
-                    segment_ms: duration_ms,
-                    speech_ms,
-                    decode_ns: res.decode_ns,
-                    truncated,
-                }))
+                d.append_dictation(res.text, norm, duration_ms, speech_ms, res.decode_ns, truncated)
+                if truncated {
+                    return .None
+                }
+                return d.finish_dictation(now)
             }
             match d.matcher.check(res.text, now) {
                 .Matched { phrase, matched_candidate, normalized, edit_distance } => {
@@ -272,10 +330,9 @@ priv fn Detector.handle_action(mut d: Detector, action: endpointer.FrameAction) 
                             match d.matcher.check(matched, now) {
                                 .Matched { edit_distance, .. } => {
                                     d.wakes_triggered += 1u64
-                                    if rest.is_empty() {
-                                        d.dictating = true
-                                    } else {
-                                        d.queue_dictation(move rest.clone(), move rest, now, duration_ms, speech_ms, res.decode_ns, truncated)
+                                    d.begin_dictation()
+                                    if !rest.is_empty() {
+                                        d.append_dictation(rest.clone(), rest, duration_ms, speech_ms, res.decode_ns, truncated)
                                     }
                                     return .Some(.Wake(WakeEvent {
                                         phrase,
@@ -355,7 +412,18 @@ pub fn Detector.feed_frame_f32(mut d: Detector, frame_512: [f32; 512]) -> Option
 /// Flush any in-progress speech segment at end-of-stream.
 pub fn Detector.flush(mut d: Detector) -> Option<Event> needs { asr.Engine } {
     let action = d.ep.flush()
-    d.handle_action(action)
+    if d.handle_action(action) is .Some(ev) {
+        if d.dictating {
+            if d.finish_dictation(d.now_ms()) is .Some(dict) {
+                d.pending = .Some(dict)
+            }
+        }
+        return .Some(ev)
+    }
+    if d.dictating {
+        return d.finish_dictation(d.now_ms())
+    }
+    .None
 }
 
 /// Offline helper: feed an arbitrary-length little-endian PCM16 16 kHz mono buffer,

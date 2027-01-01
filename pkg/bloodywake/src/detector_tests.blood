@@ -76,6 +76,35 @@ test "combined wake utterance dictates the remainder" {
     }
 }
 
+test "short pause in a dictated sentence stays one dictation" {
+    provide { std.sys.Host, asr.FakeFixed("hey jarvis") } {
+        let path = "fixtures/dictate_short_pause.wav"
+        if !std.sys.Fs.exists(path)? {
+            assert true
+            return
+        }
+        let wav = std.sys.Fs.read(path)?
+        let d = Detector.new(Config {
+            matcher: matcher.Config { phrases: ["Hey Jarvis"] },
+            emit_non_matches: true,
+            dictate: true,
+            dictate_pause_ms: 1800u64,
+        })
+        let events = d.feed_wav(wav.view_of())?
+        let wakes: u64 = 0u64
+        let dicts: u64 = 0u64
+        for ev in events {
+            match ev {
+                .Wake(_) => { wakes += 1u64 }
+                .Dictation(_) => { dicts += 1u64 }
+                _ => {}
+            }
+        }
+        assert wakes == 1u64
+        assert dicts == 1u64
+    }
+}
+
 test "tinyasr_e2e_wav_clips runs full silero -> endpointer -> tinyasr -> matcher pipeline" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let model_path = "models/en-ru-uk.tzf.gz"
