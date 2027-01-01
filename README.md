@@ -14,6 +14,7 @@ There is no Python runtime and no cloud speech service. Model weights are downlo
 | `config/` | Default phrase file `bloodywake.conf` |
 | `fixtures/` | Offline WAV clips and the two short beep files |
 | `models/` | Downloaded TinyASR pack (gitignored except `.gitkeep`) |
+| `docs/` | Benchmark notes |
 | `out/` | Build output (gitignored) |
 
 `.mcm/`, `.blood/`, `models/` weights, and `out/` stay out of git.
@@ -37,10 +38,19 @@ curl -L -o models/en-ru-uk.tzf.gz \
   https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-ru-uk.tzf.gz
 ```
 
-Build the small release binary, then strip it:
+Build the small release binary with profile-guided optimization, then strip it. Train the profile on the offline fixtures, merge it with Apple `llvm-profdata`, and rebuild. Numbers for each trial are in `docs/benchmarks.md`.
 
 ```bash
-blood build cli.main --release --opt z --lto full -o out/bloodywake
+blood build cli.main --release --opt z --lto full --pgo generate=out/pgo-prof -o out/pgo-gen
+./out/pgo-gen bench-wav --phrase "Hey Jarvis" --bin out/pgo-gen
+./out/pgo-gen wav fixtures/wake_positive.wav --phrase "Hey Jarvis" --no-sound
+./out/pgo-gen wav fixtures/wake_hey_iris.wav --phrase "Hey Iris" --no-sound
+./out/pgo-gen wav fixtures/wake_hey_ace.wav --phrase "Hey Ace" --no-sound
+./out/pgo-gen wav fixtures/wake_negative.wav --phrase "Hey Jarvis" --no-sound
+./out/pgo-gen wav fixtures/dictate_hey_jarvis_lights.wav --phrase "Hey Jarvis" --no-sound
+./out/pgo-gen wav fixtures/dictate_short_pause.wav --phrase "Hey Jarvis" --no-sound
+xcrun llvm-profdata merge -o out/pgo.profdata out/pgo-prof/*.profraw
+blood build cli.main --release --opt z --lto full --pgo use=out/pgo.profdata -o out/bloodywake
 strip out/bloodywake
 ```
 
