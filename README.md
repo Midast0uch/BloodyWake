@@ -22,7 +22,7 @@ strip out/bloodywake
 ./out/bloodywake mic --seconds 60 --phrase "Hey Iris" --model models/en-ru-uk.tzf.gz
 ```
 
-Other phrases work the same way, for example `--phrase "Hey Ace"` or `--phrase "Hey Jarvis"`. `--no-sound` disables the short wake chime.
+Other phrases work the same way, for example `--phrase "Hey Ace"` or `--phrase "Hey Jarvis"`. A short wake chime plays on wake. When dictation stops, a different two-note beep plays. `--no-sound` mutes both.
 
 After a wake, BloodyWake keeps listening with the same TinyASR model and prints a `dictation` JSON event when the following speech pauses. The wake phrase is left out of that transcript. `--no-dictate` turns this off.
 

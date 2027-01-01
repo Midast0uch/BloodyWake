@@ -111,9 +111,9 @@ priv fn load_model(path: str) -> tiny.WakeModel needs { std.sys.Fs, std.tasks.Ta
     tiny.WakeModel.load(move pack, "en", 1u64) catch { e => fail err(e.message) }
 }
 
-priv fn play_wake_sound(enabled: bool) needs { std.sys.Process } {
+priv fn play_wav(enabled: bool, path: str) needs { std.sys.Process } {
     if !enabled { return }
-    let argv: Vec<str> = ["/usr/bin/afplay", "-v", "0.18", "fixtures/wake_chime.wav"]
+    let argv: Vec<str> = ["/usr/bin/afplay", "-v", "0.18", path.clone()]
     let cmd = std.sys.argv_command(argv)
     let played = try {
         let _ = std.sys.Process.run(cmd)?
@@ -127,10 +127,21 @@ priv fn play_wake_sound(enabled: bool) needs { std.sys.Process } {
     let _ = played
 }
 
+priv fn play_wake_sound(enabled: bool) needs { std.sys.Process } {
+    play_wav(enabled, "fixtures/wake_chime.wav")
+}
+
+priv fn play_dictate_end_sound(enabled: bool) needs { std.sys.Process } {
+    play_wav(enabled, "fixtures/dictate_end.wav")
+}
+
 priv fn note_event(ev: bloodywake.Event, sound: bool, mut wakes: u64) needs { std.sys.Stdio, std.sys.Process } fails { CliError } {
     if ev is .Wake(_) {
         wakes += 1u64
         play_wake_sound(sound)
+    }
+    if ev is .Dictation(_) {
+        play_dictate_end_sound(sound)
     }
     emit_event(ev) catch { e => fail err("stdout failed: $e") }
 }
