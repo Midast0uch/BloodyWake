@@ -39,9 +39,14 @@ pub fn matcher_config(move set: PhraseSet) -> matcher.Config {
 }
 
 pub fn detector_config_from(move set: PhraseSet) -> bloodywake.Config {
+    detector_config_dictate(set, true)
+}
+
+pub fn detector_config_dictate(move set: PhraseSet, dictate: bool) -> bloodywake.Config {
     bloodywake.Config {
         matcher: matcher_config(set),
         emit_non_matches: true,
+        dictate,
     }
 }
 

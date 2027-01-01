@@ -17,16 +17,27 @@ curl -L -o models/en-ru-uk.tzf.gz \
 Requires Blood 0.0.28 on `PATH` from this workspace (`workspace.blood` pins that toolchain).
 
 ```bash
-blood build cli.main --release -o out/bloodywake
+blood build cli.main --release --opt z -o out/bloodywake
+strip out/bloodywake
 ./out/bloodywake mic --seconds 60 --phrase "Hey Iris" --model models/en-ru-uk.tzf.gz
 ```
 
 Other phrases work the same way, for example `--phrase "Hey Ace"` or `--phrase "Hey Jarvis"`. `--no-sound` disables the short wake chime.
 
+After a wake, BloodyWake keeps listening with the same TinyASR model and prints a `dictation` JSON event when the following speech pauses. The wake phrase is left out of that transcript. `--no-dictate` turns this off.
+
+```bash
+./out/bloodywake wav fixtures/dictate_hey_jarvis_lights.wav --phrase "Hey Jarvis" --no-sound
+./out/bloodywake mic --seconds 60 --phrase "Hey Jarvis" --no-dictate
+```
+
+`--opt z` plus `strip` is the small release build. Wake fixtures still fire. Decode is a few milliseconds slower than `--release` without `--opt z`.
+
 Offline check:
 
 ```bash
 ./out/bloodywake wav fixtures/wake_positive.wav --phrase "Hey Jarvis" --no-sound
+./out/bloodywake bench-wav --phrase "Hey Jarvis"
 ```
 
 ## Windows

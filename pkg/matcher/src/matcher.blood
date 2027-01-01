@@ -58,7 +58,7 @@ pub fn default_aliases_for(phrase: str) -> Vec<str> {
         return ["a jarvis", "hey jarvas", "hey javis", "hey jarvus"]
     }
     if norm == "hey iris" {
-        return ["a iris", "hey irish", "hey iriss", "hey iras", "hey irys", "hey aires", "hey nairus", "hey naris", "hey narus"]
+        return ["a iris", "hey irish", "hey iriss", "hey iras", "hey irys", "hey aires", "hey nairus", "hey nairas", "hey naris", "hey narus"]
     }
     if norm == "hey ace" {
         return ["a ace", "hey ase", "hey ayce", "hey as", "hey eis"]

@@ -41,6 +41,41 @@ test "detector stays silent on pure silence with FakeFixed" {
     }
 }
 
+test "combined wake utterance dictates the remainder" {
+    provide { std.sys.Host, asr.FakeFixed("hey jarvis turn off the lights") } {
+        let path = "fixtures/wake_positive.wav"
+        if !std.sys.Fs.exists(path)? {
+            assert true
+            return
+        }
+        let wav = std.sys.Fs.read(path)?
+        let d = Detector.new(Config {
+            matcher: matcher.Config { phrases: ["Hey Jarvis"] },
+            emit_non_matches: true,
+            dictate: true,
+        })
+        let events = d.feed_wav(wav.view_of())?
+        let got_wake = false
+        let got_dict = false
+        let dict_norm = ""
+        for ev in events {
+            match ev {
+                .Wake(w) => {
+                    got_wake = true
+                    assert w.normalized == "hey jarvis turn off the lights"
+                }
+                .Dictation(t) => {
+                    got_dict = true
+                    dict_norm = t.normalized.clone()
+                }
+                _ => {}
+            }
+        }
+        assert got_wake && got_dict
+        assert dict_norm == "turn off the lights"
+    }
+}
+
 test "tinyasr_e2e_wav_clips runs full silero -> endpointer -> tinyasr -> matcher pipeline" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let model_path = "models/en-ru-uk.tzf.gz"

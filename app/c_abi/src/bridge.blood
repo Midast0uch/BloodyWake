@@ -50,6 +50,11 @@ priv fn events_json(events: [bloodywake.Event]) -> str {
                 w.field_str("transcript", e.transcript)
                 w.field_u64("decode_ms", e.decode_ns / 1_000_000u64)
             }
+            .Dictation(e) => {
+                w.field_str("event", "dictation")
+                w.field_str("transcript", e.transcript)
+                w.field_u64("decode_ms", e.decode_ns / 1_000_000u64)
+            }
             .AsrError { error, .. } => {
                 w.field_str("event", "asr_error")
                 w.field_str("message", error.message)
@@ -90,7 +95,7 @@ pub fn bw_create(model_path: [u8], mut err: [u8]) -> u64 {
             e => return fail_msg(mut err, "c_abi: model read failed: $e")
         }
         let model = try {
-            tiny.WakeModel.load(move pack, "en", 4u64)?
+            tiny.WakeModel.load(move pack, "en", 1u64)?
         } catch {
             e => return fail_msg(mut err, e.message)
         }

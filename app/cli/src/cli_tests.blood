@@ -34,6 +34,28 @@ test "parse_opts accepts --no-sound" {
     assert !opts.sound
 }
 
+test "parse_opts accepts --no-dictate" {
+    let opts = parse_opts(["bloodywake", "wav", "fixtures/wake_positive.wav", "--no-dictate"])?
+    assert opts.dictate == false
+    assert opts.dictate_wav == "fixtures/dictate_hey_jarvis_lights.wav"
+}
+
+test "dictation events encode as one JSON object" {
+    let ev = bloodywake.Event.Dictation(bloodywake.DictationEvent {
+        transcript: "turn off the lights",
+        normalized: "turn off the lights",
+        timestamp_ms: 1600u64,
+        segment_ms: 1400u64,
+        speech_ms: 1100u64,
+        decode_ns: 21_000_000u64,
+        truncated: false,
+    })
+    let line = event_json(ev) ?? ""
+    assert line.contains("\"event\":\"dictation\"")
+    assert line.contains("\"transcript\":\"turn off the lights\"")
+    assert line.contains("\"decode_ms\":21")
+}
+
 test "config text loads phrases and per-phrase aliases" {
     let set = parse_config_text("phrase Hey Bloody\nalias Hey Bloody = hey buddy\n")?
     assert set.phrases.len() == 1u64

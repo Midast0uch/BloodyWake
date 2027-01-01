@@ -9,6 +9,8 @@ pub struct Config {
     pub emit_non_matches: bool = false
     /// When true, emit `.SpeechStarted` and `.SpeechDiscarded` lifecycle events.
     pub emit_vad_events: bool = false
+    /// When true, after a wake keep the following speech and emit `.Dictation(...)`.
+    pub dictate: bool = true
 }
 
 pub struct WakeEvent {
@@ -34,9 +36,20 @@ pub struct TranscriptEvent {
     pub truncated: bool
 }
 
+pub struct DictationEvent {
+    pub transcript: str
+    pub normalized: str
+    pub timestamp_ms: u64
+    pub segment_ms: u64
+    pub speech_ms: u64
+    pub decode_ns: u64
+    pub truncated: bool
+}
+
 pub enum Event {
     Wake(WakeEvent)
     Transcript(TranscriptEvent)
+    Dictation(DictationEvent)
     SpeechStarted { timestamp_ms: u64 }
     SpeechDiscarded { timestamp_ms: u64 }
     SuppressedCooldown { phrase: str, transcript: str, normalized: str, timestamp_ms: u64, remaining_ms: u64 }
@@ -50,10 +63,16 @@ pub struct Detector {
     priv frames_seen: u64
     priv segments_decoded: u64
     priv wakes_triggered: u64
+    priv dictating: bool
+    priv pending: Option<Event>
 }
 
 pub fn Detector.new(move cfg: Config) -> Detector {
-    let ep = endpointer.WakeEndpointer.new(cfg.endpointer)
+    let ep_cfg = cfg.endpointer
+    if cfg.dictate && ep_cfg.max_speech_ms < 8000u64 {
+        ep_cfg.max_speech_ms = 8000u64
+    }
+    let ep = endpointer.WakeEndpointer.new(ep_cfg)
     let m = matcher.Matcher.new(cfg.matcher)
     Detector {
         cfg,
@@ -62,6 +81,8 @@ pub fn Detector.new(move cfg: Config) -> Detector {
         frames_seen: 0u64,
         segments_decoded: 0u64,
         wakes_triggered: 0u64,
+        dictating: false,
+        pending: .None,
     }
 }
 
@@ -71,6 +92,125 @@ pub fn Detector.reset(mut d: Detector) {
     d.frames_seen = 0u64
     d.segments_decoded = 0u64
     d.wakes_triggered = 0u64
+    d.dictating = false
+    d.pending = .None
+}
+
+/// Pop a queued follow-up event, such as dictation remainder from the wake utterance.
+pub fn Detector.take_pending(mut d: Detector) -> Option<Event> {
+    std.mem.take(mut d.pending)
+}
+
+priv fn split_words(norm: str) -> Vec<str> {
+    let words: Vec<str> = []
+    for w in norm.split(" ") {
+        if !w.is_empty() { words.push(w.clone()) }
+    }
+    words
+}
+
+priv fn join_words(words: [str], start: u64) -> str {
+    let out = ""
+    let i = start
+    while i < words.len() {
+        if !out.is_empty() { out.push(" ") }
+        out.push(words[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn span_eq(words: [str], start: u64, cand: [str]) -> bool {
+    if start + cand.len() > words.len() { return false }
+    for k in 0u64..cand.len() {
+        if words[start + k] != cand[k] { return false }
+    }
+    true
+}
+
+/// Remainder after a wake span. Empty when the utterance is only the wake phrase.
+priv fn remainder_after(normalized: str, matched: str) -> str {
+    let words = split_words(normalized)
+    let cand = split_words(matched)
+    if cand.len() == 0 || words.len() < cand.len() { return "" }
+    for start in 0u64..=(words.len() - cand.len()) {
+        if span_eq(words.view_of(), start, cand.view_of()) {
+            return join_words(words.view_of(), start + cand.len())
+        }
+    }
+    ""
+}
+
+priv fn consider_lead(normalized: str, phrase: str, cand_raw: str, mut best_phrase: str, mut best_matched: str, mut best_rest: str, mut best_words: u64) {
+    let cand = matcher.normalize(cand_raw)
+    if cand.is_empty() { return }
+    let words = split_words(normalized)
+    let cw = split_words(cand)
+    if cw.len() == 0 || words.len() < cw.len() { return }
+    if !span_eq(words.view_of(), 0u64, cw.view_of()) { return }
+    if cw.len() < best_words { return }
+    best_phrase = phrase.clone()
+    best_matched = cand
+    best_rest = join_words(words.view_of(), cw.len())
+    best_words = cw.len()
+}
+
+/// Longest wake phrase or alias that starts the utterance. Used when dictation is on
+/// so a command after the wake can exceed the matcher's extra-word limit.
+priv fn leading_wake(cfg: matcher.Config, normalized: str) -> Option<(str, str, str)> {
+    let best_phrase = ""
+    let best_matched = ""
+    let best_rest = ""
+    let best_words: u64 = 0u64
+    for p in cfg.phrases {
+        consider_lead(normalized, p, p, mut best_phrase, mut best_matched, mut best_rest, mut best_words)
+    }
+    let primary = if cfg.phrases.len() > 0 { cfg.phrases[0].clone() } else { "" }
+    for a in cfg.aliases {
+        consider_lead(normalized, primary, a, mut best_phrase, mut best_matched, mut best_rest, mut best_words)
+    }
+    for ba in cfg.bound_aliases {
+        consider_lead(normalized, ba.phrase, ba.alias, mut best_phrase, mut best_matched, mut best_rest, mut best_words)
+    }
+    if best_words == 0u64 { return .None }
+    .Some((best_phrase, best_matched, best_rest))
+}
+
+priv fn Detector.queue_dictation(mut d: Detector, move transcript: str, move normalized: str, timestamp_ms: u64, segment_ms: u64, speech_ms: u64, decode_ns: u64, truncated: bool) {
+    d.pending = .Some(.Dictation(DictationEvent {
+        transcript,
+        normalized,
+        timestamp_ms,
+        segment_ms,
+        speech_ms,
+        decode_ns,
+        truncated,
+    }))
+}
+
+priv fn Detector.emit_wake(mut d: Detector, move phrase: str, move matched_candidate: str, move transcript: str, move normalized: str, edit_distance: u64, timestamp_ms: u64, segment_ms: u64, speech_ms: u64, decode_ns: u64, truncated: bool) -> Event {
+    d.wakes_triggered += 1u64
+    if d.cfg.dictate {
+        let rest = remainder_after(normalized, matched_candidate)
+        let rest = if rest.is_empty() { remainder_after(normalized, matcher.normalize(phrase)) } else { rest }
+        if rest.is_empty() {
+            d.dictating = true
+        } else {
+            d.queue_dictation(move rest.clone(), move rest, timestamp_ms, segment_ms, speech_ms, decode_ns, truncated)
+        }
+    }
+    .Wake(WakeEvent {
+        phrase,
+        matched_candidate,
+        transcript,
+        normalized,
+        edit_distance,
+        timestamp_ms,
+        segment_ms,
+        speech_ms,
+        decode_ns,
+        truncated,
+    })
 }
 
 pub fn Detector.now_ms(d: Detector) -> u64 { d.frames_seen * endpointer.FRAME_MS }
@@ -99,21 +239,23 @@ priv fn Detector.handle_action(mut d: Detector, action: endpointer.FrameAction) 
                 }
             }
             d.ep.clear_segment()
+            if d.dictating {
+                d.dictating = false
+                let norm = matcher.normalize(res.text)
+                if norm.is_empty() { return .None }
+                return .Some(.Dictation(DictationEvent {
+                    transcript: res.text,
+                    normalized: norm,
+                    timestamp_ms: now,
+                    segment_ms: duration_ms,
+                    speech_ms,
+                    decode_ns: res.decode_ns,
+                    truncated,
+                }))
+            }
             match d.matcher.check(res.text, now) {
                 .Matched { phrase, matched_candidate, normalized, edit_distance } => {
-                    d.wakes_triggered += 1u64
-                    .Some(.Wake(WakeEvent {
-                        phrase,
-                        matched_candidate,
-                        transcript: res.text,
-                        normalized,
-                        edit_distance,
-                        timestamp_ms: now,
-                        segment_ms: duration_ms,
-                        speech_ms,
-                        decode_ns: res.decode_ns,
-                        truncated,
-                    }))
+                    .Some(d.emit_wake(move phrase, move matched_candidate, move res.text, move normalized, edit_distance, now, duration_ms, speech_ms, res.decode_ns, truncated))
                 }
                 .SuppressedCooldown { phrase, normalized, remaining_ms } => {
                     .Some(.SuppressedCooldown {
@@ -125,6 +267,42 @@ priv fn Detector.handle_action(mut d: Detector, action: endpointer.FrameAction) 
                     })
                 }
                 .NoMatch { normalized } => {
+                    if d.cfg.dictate {
+                        if leading_wake(d.cfg.matcher, normalized) is .Some((phrase, matched, rest)) {
+                            match d.matcher.check(matched, now) {
+                                .Matched { edit_distance, .. } => {
+                                    d.wakes_triggered += 1u64
+                                    if rest.is_empty() {
+                                        d.dictating = true
+                                    } else {
+                                        d.queue_dictation(move rest.clone(), move rest, now, duration_ms, speech_ms, res.decode_ns, truncated)
+                                    }
+                                    return .Some(.Wake(WakeEvent {
+                                        phrase,
+                                        matched_candidate: matched,
+                                        transcript: res.text,
+                                        normalized,
+                                        edit_distance,
+                                        timestamp_ms: now,
+                                        segment_ms: duration_ms,
+                                        speech_ms,
+                                        decode_ns: res.decode_ns,
+                                        truncated,
+                                    }))
+                                }
+                                .SuppressedCooldown { phrase, remaining_ms, .. } => {
+                                    return .Some(.SuppressedCooldown {
+                                        phrase,
+                                        transcript: res.text,
+                                        normalized,
+                                        timestamp_ms: now,
+                                        remaining_ms,
+                                    })
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     if d.cfg.emit_non_matches {
                         .Some(.Transcript(TranscriptEvent {
                             transcript: res.text,
@@ -189,6 +367,9 @@ pub fn Detector.feed_pcm16_bytes(mut d: Detector, pcm_le: [u8]) -> Vec<Event> ne
         if d.feed_frame_i16_bytes(pcm_le[pos..pos + endpointer.FRAME_BYTES]) is .Some(ev) {
             events.push(ev)
         }
+        if d.take_pending() is .Some(ev) {
+            events.push(ev)
+        }
         pos += endpointer.FRAME_BYTES
     }
     if pos < pcm_le.len() {
@@ -198,8 +379,14 @@ pub fn Detector.feed_pcm16_bytes(mut d: Detector, pcm_le: [u8]) -> Vec<Event> ne
         if d.feed_frame_i16_bytes(tail) is .Some(ev) {
             events.push(ev)
         }
+        if d.take_pending() is .Some(ev) {
+            events.push(ev)
+        }
     }
     if d.flush() is .Some(ev) {
+        events.push(ev)
+    }
+    if d.take_pending() is .Some(ev) {
         events.push(ev)
     }
     events

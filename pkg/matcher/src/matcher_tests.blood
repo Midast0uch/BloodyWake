@@ -118,6 +118,13 @@ test "hey iris and hey ace aliases match without waking on unrelated speech" {
         }
         _ => assert false
     }
+    match iris.check("Hey Nairas!", 1750u64) {
+        .Matched { phrase, normalized, .. } => {
+            assert phrase == "Hey Iris"
+            assert normalized == "hey nairas"
+        }
+        _ => assert false
+    }
     match iris.check("Turn off the lights", 2000u64) {
         .NoMatch { .. } => {}
         _ => assert false

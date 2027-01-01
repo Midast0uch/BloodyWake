@@ -27,6 +27,16 @@ pub fn event_json(ev: bloodywake.Event) -> Option<str> {
             w.field_u64("speech_ms", e.speech_ms)
             w.field_u64("timestamp_ms", e.timestamp_ms)
         }
+        .Dictation(e) => {
+            w.field_str("event", "dictation")
+            w.field_str("transcript", e.transcript)
+            w.field_str("normalized", e.normalized)
+            w.field_u64("latency_ms", decode_ms(e.decode_ns))
+            w.field_u64("decode_ms", decode_ms(e.decode_ns))
+            w.field_u64("segment_ms", e.segment_ms)
+            w.field_u64("speech_ms", e.speech_ms)
+            w.field_u64("timestamp_ms", e.timestamp_ms)
+        }
         .AsrError { error, timestamp_ms } => {
             w.field_str("event", "asr_error")
             w.field_str("message", error.message)
