@@ -4,6 +4,7 @@ pub struct PhraseSet {
     pub phrases: Vec<str>
     pub aliases: Vec<str>
     pub bound_aliases: Vec<matcher.BoundAlias>
+    pub dictate_pause_ms: u64 = 1800u64
 }
 
 priv fn push_unique(mut xs: Vec<str>, move value: str) {
@@ -26,7 +27,7 @@ pub fn default_phrases() -> PhraseSet {
     let phrases: Vec<str> = ["Hey Jarvis"]
     let aliases: Vec<str> = []
     for a in matcher.default_aliases_for("Hey Jarvis") { aliases.push(a.clone()) }
-    PhraseSet { phrases, aliases, bound_aliases: [] }
+    PhraseSet { phrases, aliases, bound_aliases: [], dictate_pause_ms: 1800u64 }
 }
 
 pub fn matcher_config(move set: PhraseSet) -> matcher.Config {
@@ -67,6 +68,7 @@ priv fn parse_alias_line(line: str) -> matcher.BoundAlias fails { CliError } {
 pub fn parse_config_text(text: str) -> PhraseSet fails { CliError } {
     let phrases: Vec<str> = []
     let bound_aliases: Vec<matcher.BoundAlias> = []
+    let dictate_pause_ms: u64 = 1800u64
     for raw in text.split("\n") {
         let line = raw.trim()
         if line.is_empty() || line.starts_with("#") { continue }
@@ -76,12 +78,16 @@ pub fn parse_config_text(text: str) -> PhraseSet fails { CliError } {
             push_unique(mut phrases, p.clone())
         } else if line.starts_with("alias ") {
             bound_aliases.push(parse_alias_line(line[6u64..])?)
+        } else if line.starts_with("dictate_pause_ms ") {
+            let raw_ms = line[17u64..].trim()
+            dictate_pause_ms = std.text.parse_u64(raw_ms) ?? fail err("invalid dictate_pause_ms")
+            if dictate_pause_ms == 0u64 { fail err("dictate_pause_ms must be > 0") }
         } else {
             fail err("unknown config line: $line")
         }
     }
     if phrases.len() == 0 { fail err("config has no phrases") }
-    PhraseSet { phrases, aliases: [], bound_aliases }
+    PhraseSet { phrases, aliases: [], bound_aliases, dictate_pause_ms }
 }
 
 pub fn load_config_file(path: str) -> PhraseSet needs { std.sys.Fs } fails { CliError } {
@@ -106,7 +112,7 @@ pub fn merge_cli_phrases(move base: PhraseSet, phrases: [str], aliases: [matcher
         for a in aliases {
             bound.push(matcher.BoundAlias { phrase: a.phrase.clone(), alias: a.alias.clone() })
         }
-        PhraseSet { phrases: next_phrases, aliases: base.aliases, bound_aliases: bound }
+        PhraseSet { phrases: next_phrases, aliases: base.aliases, bound_aliases: bound, dictate_pause_ms: base.dictate_pause_ms }
     } else {
         for p in next_phrases {
             for a in matcher.default_aliases_for(p) {
@@ -116,6 +122,6 @@ pub fn merge_cli_phrases(move base: PhraseSet, phrases: [str], aliases: [matcher
         for a in aliases {
             bound.push(matcher.BoundAlias { phrase: a.phrase.clone(), alias: a.alias.clone() })
         }
-        PhraseSet { phrases: next_phrases, aliases: [], bound_aliases: bound }
+        PhraseSet { phrases: next_phrases, aliases: [], bound_aliases: bound, dictate_pause_ms: base.dictate_pause_ms }
     }
 }

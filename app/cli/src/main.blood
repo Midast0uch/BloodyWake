@@ -27,6 +27,7 @@ priv struct Opts {
     dictate: bool
     dictate_wav: str
     dictate_pause_ms: u64
+    dictate_pause_set: bool
 }
 
 priv fn usage() -> str {
@@ -59,6 +60,7 @@ priv fn parse_opts(args: [str]) -> Opts fails { CliError } {
     let dictate = true
     let dictate_wav = "fixtures/dictate_hey_jarvis_lights.wav"
     let dictate_pause_ms: u64 = 1800u64
+    let dictate_pause_set = false
     while i < args.len() {
         let flag = args[i]
         if flag == "--no-sound" {
@@ -86,12 +88,14 @@ priv fn parse_opts(args: [str]) -> Opts fails { CliError } {
             dictate_wav = val.clone()
         } else if flag == "--dictate-pause-ms" {
             dictate_pause_ms = std.text.parse_u64(val) ?? fail err("invalid --dictate-pause-ms")
+            if dictate_pause_ms == 0u64 { fail err("invalid --dictate-pause-ms") }
+            dictate_pause_set = true
         } else {
             fail err("unknown flag $flag")
         }
         i += 2u64
     }
-    Opts { cmd, wav, model, phrases, aliases, config, pos, neg, bin, seconds, sound, dictate, dictate_wav, dictate_pause_ms }
+    Opts { cmd, wav, model, phrases, aliases, config, pos, neg, bin, seconds, sound, dictate, dictate_wav, dictate_pause_ms, dictate_pause_set }
 }
 
 priv fn resolve_phrases(opts: Opts) -> PhraseSet needs { std.sys.Fs } fails { CliError } {
@@ -101,13 +105,21 @@ priv fn resolve_phrases(opts: Opts) -> PhraseSet needs { std.sys.Fs } fails { Cl
         let bytes = try { std.sys.Fs.read("bloodywake.conf")? } catch {
             e => {
                 let _ = e
-                return merge_cli_phrases(default_phrases(), opts.phrases.view_of(), opts.aliases.view_of())
+                let set = merge_cli_phrases(default_phrases(), opts.phrases.view_of(), opts.aliases.view_of())
+                if opts.dictate_pause_set {
+                    set.dictate_pause_ms = opts.dictate_pause_ms
+                }
+                return set
             }
         }
         let text = std.bytes.to_str(bytes.view_of()) catch { e => fail err("config is not utf-8: $e") }
         parse_config_text(text)?
     }
-    merge_cli_phrases(base, opts.phrases.view_of(), opts.aliases.view_of())
+    let set = merge_cli_phrases(base, opts.phrases.view_of(), opts.aliases.view_of())
+    if opts.dictate_pause_set {
+        set.dictate_pause_ms = opts.dictate_pause_ms
+    }
+    set
 }
 
 priv fn load_model(path: str) -> tiny.WakeModel needs { std.sys.Fs, std.tasks.Tasks } fails { CliError } {
@@ -234,7 +246,7 @@ priv fn clone_phrases(set: PhraseSet) -> PhraseSet {
     for a in set.bound_aliases {
         bound_aliases.push(matcher.BoundAlias { phrase: a.phrase.clone(), alias: a.alias.clone() })
     }
-    PhraseSet { phrases, aliases, bound_aliases }
+    PhraseSet { phrases, aliases, bound_aliases, dictate_pause_ms: set.dictate_pause_ms }
 }
 
 priv fn run_bench(model: tiny.WakeModel, opts: Opts, load_ms: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliError } {
@@ -285,7 +297,7 @@ priv fn run_bench(model: tiny.WakeModel, opts: Opts, load_ms: u64) needs { std.s
         }
 
         let dict_wav = std.sys.Fs.read(opts.dictate_wav) catch { e => fail err("dictate wav read failed: $e") }
-        let dict = bloodywake.Detector.new(detector_config_pause(clone_phrases(phrases), true, opts.dictate_pause_ms))
+        let dict = bloodywake.Detector.new(detector_config_pause(clone_phrases(phrases), true, phrases.dictate_pause_ms))
         let dict_events = dict.feed_wav(dict_wav.view_of()) catch { e => fail err(e.message) }
         let dict_wake = false
         let dict_decode_ms: u64 = 0u64
@@ -359,10 +371,12 @@ pub fn main() -> u8 {
         let result = try {
             if opts.cmd == "wav" {
                 let set = resolve_phrases(opts)?
-                let _ = run_wav(model, opts.wav, set, opts.sound, opts.dictate, opts.dictate_pause_ms)?
+                let pause = set.dictate_pause_ms
+                let _ = run_wav(model, opts.wav, set, opts.sound, opts.dictate, pause)?
             } else if opts.cmd == "mic" {
                 let set = resolve_phrases(opts)?
-                let _ = run_mic(model, set, opts.seconds, opts.sound, opts.dictate, opts.dictate_pause_ms)?
+                let pause = set.dictate_pause_ms
+                let _ = run_mic(model, set, opts.seconds, opts.sound, opts.dictate, pause)?
             } else {
                 run_bench(model, opts, load_ms)?
             }

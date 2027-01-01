@@ -68,4 +68,19 @@ test "config text loads phrases and per-phrase aliases" {
     assert set.phrases[0] == "Hey Bloody"
     assert set.bound_aliases.len() == 1u64
     assert set.bound_aliases[0].alias == "hey buddy"
+    assert set.dictate_pause_ms == 1800u64
+}
+
+test "config text loads dictate_pause_ms" {
+    let set = parse_config_text("phrase Hey Jarvis\ndictate_pause_ms 1500\n")?
+    assert set.dictate_pause_ms == 1500u64
+}
+
+test "CLI dictate pause overrides config pause" {
+    let opts = parse_opts(["bloodywake", "wav", "fixtures/wake_positive.wav", "--dictate-pause-ms", "2000"])?
+    assert opts.dictate_pause_set
+    let set = parse_config_text("phrase Hey Jarvis\ndictate_pause_ms 1500\n")?
+    let merged = merge_cli_phrases(set, opts.phrases.view_of(), opts.aliases.view_of())
+    let pause = if opts.dictate_pause_set { opts.dictate_pause_ms } else { merged.dictate_pause_ms }
+    assert pause == 2000u64
 }
