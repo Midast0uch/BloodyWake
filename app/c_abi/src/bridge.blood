@@ -1,0 +1,152 @@
+//! C ABI over `pkg/bloodywake`. Handles are opaque `std.hot` boxes; no mutable globals.
+//! `try_with_box*` cannot reach services, so feed takes the engine out, provides ASR, then puts it back.
+namespace c_abi
+
+priv struct Engine {
+    detector: bloodywake.Detector
+    model_h: u64
+}
+
+priv fn bytes_to_str(b: [u8]) -> str fails { std.Malformed } {
+    std.bytes.to_str(b)?
+}
+
+priv fn write_bytes(mut dst: [u8], src: [u8]) -> u64 {
+    let n = std.num.min(dst.len(), src.len())
+    for i in 0u64..n { dst[i] = src[i] }
+    n
+}
+
+priv fn fail_msg(mut err: [u8], msg: str) -> u64 {
+    let _ = write_bytes(mut err, std.bytes.of_str(msg).view_of())
+    0u64
+}
+
+priv fn detector_config() -> bloodywake.Config {
+    bloodywake.Config {
+        matcher: matcher.Config {
+            phrases: ["Hey Jarvis"],
+            aliases: ["a jarvis", "hey jarvas"],
+            max_edit_distance: 1u64,
+        },
+        emit_non_matches: true,
+    }
+}
+
+priv fn events_json(events: [bloodywake.Event]) -> str {
+    let out = ""
+    for ev in events {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        match ev {
+            .Wake(e) => {
+                w.field_str("event", "wake")
+                w.field_str("phrase", e.phrase)
+                w.field_str("transcript", e.transcript)
+                w.field_u64("decode_ms", e.decode_ns / 1_000_000u64)
+            }
+            .Transcript(e) => {
+                w.field_str("event", "transcript")
+                w.field_str("transcript", e.transcript)
+                w.field_u64("decode_ms", e.decode_ns / 1_000_000u64)
+            }
+            .AsrError { error, .. } => {
+                w.field_str("event", "asr_error")
+                w.field_str("message", error.message)
+            }
+            _ => {
+                w.field_str("event", "other")
+            }
+        }
+        w.end_object()
+        if !out.is_empty() { out.push("\n") }
+        out.push(w.finish())
+    }
+    out
+}
+
+/// ASR layer that leases the boxed TinyASR model for each decode.
+priv layer BoxedAsr(handle: u64): asr.Engine needs { std.tasks.Tasks } {
+    fn transcribe(pcm16k_f32: [f32]) -> asr.Result fails { asr.Error } {
+        let .Some(model) = std.hot.try_box_take<tiny.WakeModel>(handle) else {
+            fail asr.Error { kind: .DecodeFailed, message: "c_abi: model handle busy" }
+        }
+        let result = model.transcribe(pcm16k_f32)
+        let _ = std.hot.try_box_put<tiny.WakeModel>(handle, model)
+        result
+    }
+}
+
+/// Load the TinyASR model and return an opaque handle, or 0 on failure.
+@export("bw_create")
+pub fn bw_create(model_path: [u8], mut err: [u8]) -> u64 {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let path = bytes_to_str(model_path) catch {
+            e => return fail_msg(mut err, "c_abi: model path is not utf-8: $e")
+        }
+        let pack = try {
+            std.sys.Fs.read(path)?
+        } catch {
+            e => return fail_msg(mut err, "c_abi: model read failed: $e")
+        }
+        let model = try {
+            tiny.WakeModel.load(move pack, "en", 4u64)?
+        } catch {
+            e => return fail_msg(mut err, e.message)
+        }
+        let model_h = match std.hot.try_box_new_shared(move model) {
+            .Ok(h) => h
+            .Err(_) => return fail_msg(mut err, "c_abi: model handle alloc failed")
+        }
+        let engine = Engine {
+            detector: bloodywake.Detector.new(detector_config()),
+            model_h,
+        }
+        match std.hot.try_box_new_shared(move engine) {
+            .Ok(h) => h
+            .Err(_) => {
+                let _ = std.hot.try_box_drop<tiny.WakeModel>(model_h)
+                fail_msg(mut err, "c_abi: handle alloc failed")
+            }
+        }
+    }
+}
+
+/// Feed a 16 kHz mono PCM16 WAV. Writes NDJSON events into `out` and returns the byte count, or 0 on failure.
+@export("bw_feed_wav")
+pub fn bw_feed_wav(handle: u64, wav: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    provide { std.tasks.PoolTasks } {
+        let .Some(engine) = std.hot.try_box_take<Engine>(handle) else {
+            return fail_msg(mut err, "c_abi: invalid handle")
+        }
+        let model_h = engine.model_h
+        let detector = engine.detector
+        detector.reset()
+        let json = provide { BoxedAsr(model_h) } {
+            try {
+                let events = detector.feed_wav(wav)?
+                events_json(events.view_of())
+            } catch {
+                e => e.message
+            }
+        }
+        let restored = Engine { detector, model_h }
+        let _ = std.hot.try_box_put<Engine>(handle, restored)
+        if json.starts_with("wav:") || json.starts_with("c_abi:") {
+            return fail_msg(mut err, json)
+        }
+        write_bytes(mut out, std.bytes.of_str(json).view_of())
+    }
+}
+
+@export("bw_destroy")
+pub fn bw_destroy(handle: u64) {
+    let .Some(engine) = std.hot.try_box_take<Engine>(handle) else { return }
+    let model_h = engine.model_h
+    let _ = std.hot.try_box_put<Engine>(handle, engine)
+    let _ = std.hot.try_box_drop<Engine>(handle)
+    let _ = std.hot.try_box_drop<tiny.WakeModel>(model_h)
+}
+
+@export("bw_last_ok")
+pub fn bw_last_ok() -> u32 { 1u32 }

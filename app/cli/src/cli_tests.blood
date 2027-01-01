@@ -1,0 +1,27 @@
+namespace cli
+
+test "wake events encode as one JSON object" {
+    let ev = bloodywake.Event.Wake(bloodywake.WakeEvent {
+        phrase: "Hey Jarvis",
+        matched_candidate: "hey jarvis",
+        transcript: "Hey Jarvis.",
+        normalized: "hey jarvis",
+        edit_distance: 0u64,
+        timestamp_ms: 960u64,
+        segment_ms: 992u64,
+        speech_ms: 800u64,
+        decode_ns: 17_000_000u64,
+        truncated: false,
+    })
+    let line = event_json(ev) ?? ""
+    assert line.contains("\"event\":\"wake\"")
+    assert line.contains("\"phrase\":\"Hey Jarvis\"")
+    assert line.contains("\"decode_ms\":17")
+}
+
+test "parse_opts reads wav path and flags" {
+    let opts = parse_opts(["bloodywake", "wav", "fixtures/wake_positive.wav", "--phrase", "Hey Jarvis"])?
+    assert opts.cmd == "wav"
+    assert opts.wav == "fixtures/wake_positive.wav"
+    assert opts.phrase == "Hey Jarvis"
+}

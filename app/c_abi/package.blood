@@ -1,0 +1,19 @@
+Package {
+    name: "c_abi"
+    caps: [.Fs, .Scheduler]
+    test_caps: [.Fs, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bloodywake", caps: [] }
+        Dep { name: "tinyasr", caps: [.Scheduler] }
+        Dep { name: "asr", caps: [] }
+        Dep { name: "matcher", caps: [] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "bw_create",
+            "bw_feed_wav",
+            "bw_destroy",
+            "bw_last_ok",
+        ]
+    }
+}

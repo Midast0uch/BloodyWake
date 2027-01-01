@@ -1,0 +1,75 @@
+namespace cli
+
+priv fn decode_ms(ns: u64) -> u64 { ns / 1_000_000u64 }
+
+pub fn event_json(ev: bloodywake.Event) -> Option<str> {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    match ev {
+        .Wake(e) => {
+            w.field_str("event", "wake")
+            w.field_str("phrase", e.phrase)
+            w.field_str("transcript", e.transcript)
+            w.field_str("normalized", e.normalized)
+            w.field_u64("latency_ms", decode_ms(e.decode_ns))
+            w.field_u64("decode_ms", decode_ms(e.decode_ns))
+            w.field_u64("segment_ms", e.segment_ms)
+            w.field_u64("speech_ms", e.speech_ms)
+            w.field_u64("timestamp_ms", e.timestamp_ms)
+        }
+        .Transcript(e) => {
+            w.field_str("event", "transcript")
+            w.field_str("transcript", e.transcript)
+            w.field_str("normalized", e.normalized)
+            w.field_u64("latency_ms", decode_ms(e.decode_ns))
+            w.field_u64("decode_ms", decode_ms(e.decode_ns))
+            w.field_u64("segment_ms", e.segment_ms)
+            w.field_u64("speech_ms", e.speech_ms)
+            w.field_u64("timestamp_ms", e.timestamp_ms)
+        }
+        .AsrError { error, timestamp_ms } => {
+            w.field_str("event", "asr_error")
+            w.field_str("message", error.message)
+            w.field_u64("timestamp_ms", timestamp_ms)
+        }
+        .SuppressedCooldown { phrase, transcript, normalized, timestamp_ms, remaining_ms } => {
+            w.field_str("event", "cooldown")
+            w.field_str("phrase", phrase)
+            w.field_str("transcript", transcript)
+            w.field_str("normalized", normalized)
+            w.field_u64("timestamp_ms", timestamp_ms)
+            w.field_u64("remaining_ms", remaining_ms)
+        }
+        .SpeechStarted { timestamp_ms } => {
+            w.field_str("event", "speech_started")
+            w.field_u64("timestamp_ms", timestamp_ms)
+        }
+        .SpeechDiscarded { timestamp_ms } => {
+            w.field_str("event", "speech_discarded")
+            w.field_u64("timestamp_ms", timestamp_ms)
+        }
+    }
+    w.end_object()
+    .Some(w.finish())
+}
+
+pub fn emit_event(ev: bloodywake.Event) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if event_json(ev) is .Some(line) {
+        std.sys.Stdio.write_out("${line}\n")?
+    }
+}
+
+pub fn emit_ready() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("{\"event\":\"ready\"}\n")?
+}
+
+pub fn detector_config(phrase: str) -> bloodywake.Config {
+    bloodywake.Config {
+        matcher: matcher.Config {
+            phrases: [phrase.clone()],
+            aliases: ["a jarvis", "hey jarvas"],
+            max_edit_distance: 1u64,
+        },
+        emit_non_matches: true,
+    }
+}

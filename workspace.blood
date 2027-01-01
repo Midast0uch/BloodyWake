@@ -8,5 +8,7 @@ Workspace {
         "pkg/tinyasr",
         "pkg/audio_cap",
         "pkg/bloodywake",
+        "app/cli",
+        "app/c_abi",
     ]
 }
